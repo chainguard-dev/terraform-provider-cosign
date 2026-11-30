@@ -5,17 +5,21 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	intotov1 "github.com/in-toto/attestation/go/v1"
 	ctypes "github.com/sigstore/cosign/v3/pkg/types"
+	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/sigstore/sigstore-go/pkg/testing/ca"
 	"github.com/sigstore/sigstore-go/pkg/verify"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -645,6 +649,181 @@ func TestMultiSubjectStatementsVerifyOnEachSubject(t *testing.T) {
 			}
 			if _, err := verifier.Verify(entity, policyFor(other.DigestStr())); err == nil {
 				t.Errorf("verified %s, which the statement does not name", other.DigestStr())
+			}
+		})
+	}
+}
+
+// TestStatementCoversDistinctIntegers pins that predicates are compared without
+// rounding their numbers. Both integers below are the same float64, so a
+// comparison that decodes numbers that way takes a changed predicate for the
+// one already attached, and SKIPSAME keeps the old attestation.
+func TestStatementCoversDistinctIntegers(t *testing.T) {
+	repo := newTestRepo(t, true)
+	d := testDigests(t, repo, "9", 1)[0]
+	statement := func(predicate, annotations string) []byte {
+		return []byte(`{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"r","digest":{"sha256":"` + strings.Repeat("9", 63) + `0"}` + annotations + `}],"predicateType":"p","predicate":` + predicate + `}`)
+	}
+	const a, b = "9007199254740992", "9007199254740993"
+
+	for _, tt := range []struct {
+		name              string
+		existing, pending []byte
+		want              bool
+	}{
+		{"same integer", statement(`{"n":`+b+`}`, ""), statement(`{ "n" : `+b+` }`, ""), true},
+		{"distinct integers", statement(`{"n":`+a+`}`, ""), statement(`{"n":`+b+`}`, ""), false},
+		{"distinct nested integers", statement(`{"l":[{"n":`+a+`}]}`, ""), statement(`{"l":[{"n":`+b+`}]}`, ""), false},
+		{"distinct integers in subject annotations", statement(`{}`, `,"annotations":{"n":`+a+`}`), statement(`{}`, `,"annotations":{"n":`+b+`}`), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := statementCovers(tt.existing, tt.pending, d); got != tt.want {
+				t.Errorf("statementCovers() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestAttestBundleSkipSameRewritesChangedInteger is the same case end to end:
+// a predicate whose integer changed by one is a different claim, so SKIPSAME
+// signs it and replaces the attestation in place. The integers are written
+// into the payload directly, as a caller that supplies Statement.Payload can,
+// because NewStatement builds the predicate as a structpb value and rounds
+// them itself.
+func TestAttestBundleSkipSameRewritesChangedInteger(t *testing.T) {
+	ctx := context.Background()
+	repo := newTestRepo(t, true)
+	d := testDigests(t, repo, "a", 1)[0]
+
+	signer := &slowContentSigner{}
+	signer.t = t
+	var last []byte
+	for _, n := range []string{"9007199254740992", "9007199254740993"} {
+		stmt, err := NewStatement(d, strings.NewReader(`{"n":"N"}`), testPredicateType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stmt.Payload = bytes.Replace(stmt.Payload, []byte(`"N"`), []byte(n), 1)
+		if !bytes.Contains(stmt.Payload, []byte(n)) {
+			t.Fatalf("payload does not carry %s: %s", n, stmt.Payload)
+		}
+		statements := []*types.Statement{stmt}
+		withSubjectDescriptors(t, statements)
+		if err := attestBundle(ctx, SkipSame, statements, signer, nil); err != nil {
+			t.Fatal(err)
+		}
+		last = stmt.Payload
+	}
+	if calls, _ := signer.tracker.snapshot(); calls != 2 {
+		t.Errorf("got %d bundle signs, want 2: the predicate changed", calls)
+	}
+	payloads := bundlePayloads(t, d, testPredicateType)
+	if len(payloads) != 1 || !bytes.Equal(payloads[0], last) {
+		t.Errorf("attestation on %s is not the statement written last", d)
+	}
+}
+
+// blockingContentSigner holds every sign until its context is cancelled.
+type blockingContentSigner struct {
+	tracker inFlightTracker
+}
+
+func (b *blockingContentSigner) SignContent(ctx context.Context, _ sign.Content) ([]byte, error) {
+	b.tracker.enter()
+	defer b.tracker.leave()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (b *blockingContentSigner) inFlight() int {
+	b.tracker.mu.Lock()
+	defer b.tracker.mu.Unlock()
+	return b.tracker.inFlight
+}
+
+// TestAttestBundleAppendGoroutineCardinality pins that the goroutines a call
+// holds while it waits on the signer follow AttestConcurrency and not the
+// number of statements, and that cancelling the call joins all of them.
+func TestAttestBundleAppendGoroutineCardinality(t *testing.T) {
+	const statementCount = 2000
+	limit := attestConcurrencyLimit()
+
+	for _, tt := range []struct {
+		name     string
+		subjects int
+		// One goroutine for the call itself, one per subject being handled,
+		// and the workers of each of those subjects.
+		wantMax int
+	}{
+		{"one subject", 1, 1 + 1 + limit},
+		{"many subjects", 250, 1 + limit + limit*limit},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newTestRepo(t, true)
+			digests := make([]name.Digest, 0, tt.subjects)
+			for i := range tt.subjects {
+				digests = append(digests, repo.Digest(fmt.Sprintf("sha256:%064x", i)))
+			}
+			statements := make([]*types.Statement, 0, statementCount)
+			for i := range statementCount {
+				// A payload of its own per statement, so that each needs a
+				// signature and none can wait on another's.
+				stmt, err := NewStatement(digests[i%len(digests)], strings.NewReader(fmt.Sprintf(`{"n":%d}`, i)), "spdxjson")
+				if err != nil {
+					t.Fatal(err)
+				}
+				statements = append(statements, stmt)
+			}
+			withSubjectDescriptors(t, statements)
+
+			signer := &blockingContentSigner{}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			before := runtime.NumGoroutine()
+			done := make(chan error, 1)
+			go func() { done <- attestBundle(ctx, Append, statements, signer, nil) }()
+
+			deadline := time.Now().Add(10 * time.Second)
+			for signer.inFlight() < limit {
+				if time.Now().After(deadline) {
+					t.Fatalf("%d signatures in flight, want %d", signer.inFlight(), limit)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// Give workers beyond the bound, if any, time to start.
+			time.Sleep(100 * time.Millisecond)
+
+			if extra := runtime.NumGoroutine() - before; extra > tt.wantMax {
+				t.Errorf("%d goroutines for %d statements, want at most %d", extra, statementCount, tt.wantMax)
+			}
+			if _, maxInFlight := signer.tracker.snapshot(); maxInFlight > limit {
+				t.Errorf("%d signatures in flight, want at most %d", maxInFlight, limit)
+			}
+
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("attestBundle() = %v, want context.Canceled", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("attestBundle() did not return after cancellation")
+			}
+			// Wait returning means every worker has returned; the count settles
+			// once the runtime has reaped them.
+			deadline = time.Now().Add(10 * time.Second)
+			for runtime.NumGoroutine() > before {
+				if time.Now().After(deadline) {
+					t.Fatalf("%d goroutines left after cancellation, want %d", runtime.NumGoroutine(), before)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// With one subject every worker shares one context, so a slot freed
+			// by cancellation is never used. Subjects are cancelled one after
+			// another, which leaves a window between them that this cannot pin.
+			if calls, _ := signer.tracker.snapshot(); tt.subjects == 1 && calls > limit {
+				t.Errorf("%d signatures started, want at most %d: none may start after cancellation", calls, limit)
 			}
 		})
 	}

@@ -46,13 +46,21 @@ var (
 var RekorRateLimiter = tlog.RekorRateLimiter
 
 // AttestConcurrency bounds how many of one subject's Rekor uploads AttestEntity
-// keeps in flight at once, and how many of its bundle signatures AttestBundle
-// requests at once. The Rekor round trip is what each statement waits on, so
-// overlapping the uploads takes a subject with N statements from N round trips
-// down to about ceil(N / AttestConcurrency). RekorRateLimiter still governs the
-// overall request rate; this only changes how much of that budget one subject
-// may use at once. Values below 1 are treated as 1, which is the sequential
-// behaviour.
+// keeps in flight at once. The Rekor round trip is what each statement waits
+// on, so overlapping the uploads takes a subject with N statements from N round
+// trips down to about ceil(N / AttestConcurrency). RekorRateLimiter still
+// governs the overall request rate; this only changes how much of that budget
+// one subject may use at once.
+//
+// For AttestBundle the limit applies to each call rather than to each subject:
+// one call requests at most AttestConcurrency bundle signatures at once, across
+// all of its subjects. The same number bounds how many subjects the call
+// handles at once and how many signing workers each of those subjects runs, so
+// a call holds at most AttestConcurrency * (AttestConcurrency + 1) goroutines
+// however many statements it is given. Calls made concurrently each get their
+// own limit.
+//
+// Values below 1 are treated as 1, which is the sequential behaviour.
 var AttestConcurrency = 8
 
 // attestConcurrencyLimit converts AttestConcurrency into an errgroup limit.

@@ -408,7 +408,8 @@ func AttestBundle(ctx context.Context, conflict string, statements []*types.Stat
 // share no such state and are handled concurrently. Within a subject only
 // signing, which is where the network time goes (TSA and Rekor v2 inside
 // sign.Bundle), runs concurrently; see attestBundleSubject. AttestConcurrency
-// bounds the signatures in flight across the whole call.
+// bounds the signatures in flight across the whole call, the subjects handled
+// at once, and the signing workers of each subject.
 func attestBundle(ctx context.Context, conflict string, statements []*types.Statement, signer contentSigner, ropt []remote.Option) error {
 	if len(statements) == 0 {
 		return nil
@@ -432,6 +433,11 @@ func attestBundle(ctx context.Context, conflict string, statements []*types.Stat
 	g.SetLimit(attestConcurrencyLimit())
 	for _, key := range subjects {
 		g.Go(func() error {
+			// Subjects queued behind the limit do not start once another has
+			// failed or the call is cancelled.
+			if err := gctx.Err(); err != nil {
+				return err
+			}
 			return attestBundleSubject(gctx, conflict, groups[key], shared, ropt, ociOpts)
 		})
 	}
@@ -504,6 +510,12 @@ func (s *sharedSigner) sign(ctx context.Context, payload []byte, occurrence int)
 		call.err = ctx.Err()
 		return nil, call.err
 	}
+	// A slot freed by cancellation is as ready as the cancellation itself, and
+	// select picks between them at random. Do not start a signature then.
+	if err := ctx.Err(); err != nil {
+		call.err = err
+		return nil, call.err
+	}
 	call.bundle, call.err = s.inner.SignContent(ctx, &sign.DSSEData{
 		Data:        payload,
 		PayloadType: ctypes.IntotoPayloadType,
@@ -574,14 +586,27 @@ func attestBundleSubject(ctx context.Context, conflict string, statements []*typ
 	// Sign with bounded overlap. BundleSigner supports concurrent callers. A
 	// payload that another subject of this call carries too is signed once
 	// between them (see sharedSigner).
+	//
+	// The shared signer bounds the signatures in flight across the call. The
+	// limit here bounds this subject's workers, so that the goroutines waiting
+	// on the signer do not grow with the number of statements. A worker never
+	// waits on another worker of its own subject (occurrence makes their keys
+	// distinct), so a full group cannot be waiting on a statement that has not
+	// been started.
 	bundles := make([][]byte, len(statements))
 	occurrences := map[string]int{}
 	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(attestConcurrencyLimit())
 	for i, stmt := range statements {
 		occurrence := occurrences[string(stmt.Payload)]
 		occurrences[string(stmt.Payload)]++
 		if !write[i] {
 			continue
+		}
+		// Go blocks while the group is full. Once a worker has failed or the
+		// call is cancelled, start no more.
+		if gctx.Err() != nil {
+			break
 		}
 		g.Go(func() error {
 			bundleBytes, err := signer.sign(gctx, stmt.Payload, occurrence)
@@ -593,6 +618,11 @@ func attestBundleSubject(ctx context.Context, conflict string, statements []*typ
 		})
 	}
 	if err := g.Wait(); err != nil {
+		return err
+	}
+	// The loop may have stopped early on a cancelled call with no worker left
+	// to report it.
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -717,8 +747,20 @@ func statementCovers(existing, pending []byte, digest name.Digest) bool {
 		Subject       []map[string]any `json:"subject"`
 		Predicate     any              `json:"predicate"`
 	}
+	// Numbers stay as written (json.Number) rather than becoming float64, which
+	// would make two integers past 2^53 compare equal and keep an attestation
+	// whose predicate has changed.
+	decode := func(payload []byte, into *statement) bool {
+		dec := json.NewDecoder(bytes.NewReader(payload))
+		dec.UseNumber()
+		if dec.Decode(into) != nil {
+			return false
+		}
+		_, err := dec.Token()
+		return errors.Is(err, io.EOF)
+	}
 	var have, want statement
-	if json.Unmarshal(existing, &have) != nil || json.Unmarshal(pending, &want) != nil {
+	if !decode(existing, &have) || !decode(pending, &want) {
 		return false
 	}
 	if have.Type != want.Type || have.PredicateType != want.PredicateType || !reflect.DeepEqual(have.Predicate, want.Predicate) {
