@@ -350,3 +350,54 @@ func TestCachingCertProviderRecordsFulcioPhase(t *testing.T) {
 		t.Errorf("fulcio calls = %d, want 1", got)
 	}
 }
+
+// slowCertProvider blocks every GetCertificate until release is closed.
+type slowCertProvider struct {
+	inner   sign.CertificateProvider
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *slowCertProvider) GetCertificate(ctx context.Context, kp sign.Keypair, opts *sign.CertificateProviderOptions) ([]byte, error) {
+	s.started <- struct{}{}
+	<-s.release
+	return s.inner.GetCertificate(ctx, kp, opts)
+}
+
+// TestCachingCertProviderRecordsFulcioWait pins that a caller blocked on
+// another caller's in-flight request records the wait, not a Fulcio call.
+func TestCachingCertProviderRecordsFulcioWait(t *testing.T) {
+	slow := &slowCertProvider{inner: newFakeFulcio(t), started: make(chan struct{}, 1), release: make(chan struct{})}
+	c := NewCachingCertProvider(slow)
+	kp := newKeypair(t)
+	opts := &sign.CertificateProviderOptions{IDToken: testJWT(t, identity{"https://issuer.example", "subject"})}
+
+	fetchCtx, fetchRec := phase.NewContext(t.Context())
+	waitCtx, waitRec := phase.NewContext(t.Context())
+
+	errs := make(chan error, 2)
+	go func() { _, err := c.GetCertificate(fetchCtx, kp, opts); errs <- err }()
+	<-slow.started
+	go func() { _, err := c.GetCertificate(waitCtx, kp, opts); errs <- err }()
+
+	// Give the second caller time to block on the in-flight request.
+	const wait = 50 * time.Millisecond
+	time.Sleep(wait)
+	close(slow.release)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := fetchRec.Stats(); got[phase.Fulcio].Calls != 1 || got[phase.FulcioWait].Calls != 0 {
+		t.Errorf("fetching caller stats = %v, want one fulcio call and no wait", got)
+	}
+	got := waitRec.Stats()
+	if got[phase.Fulcio].Calls != 0 || got[phase.FulcioWait].Calls != 1 {
+		t.Errorf("waiting caller stats = %v, want one wait and no fulcio call", got)
+	}
+	if got[phase.FulcioWait].Total < wait/2 {
+		t.Errorf("fulcio_wait total = %v, want at least %v", got[phase.FulcioWait].Total, wait/2)
+	}
+}

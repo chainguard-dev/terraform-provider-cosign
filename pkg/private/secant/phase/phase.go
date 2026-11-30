@@ -28,6 +28,9 @@ const (
 	// Fulcio is one certificate request. Certificates are cached, so most
 	// operations record none.
 	Fulcio = "fulcio"
+	// FulcioWait is time blocked on a certificate request that another
+	// operation already has in flight for the same identity.
+	FulcioWait = "fulcio_wait"
 	// SCTVerify is loading the CT log keys and checking the certificate's SCT
 	// on the legacy path. The first call may fetch the keys from TUF.
 	SCTVerify = "sct_verify"
@@ -46,12 +49,6 @@ const (
 	// RegistryWrite is one POST, PUT, PATCH or DELETE against the registry API.
 	RegistryWrite = "registry_write"
 )
-
-// Phases lists every phase, in the order an operation usually reaches them.
-var Phases = []string{
-	OIDCToken, Fulcio, SCTVerify, RekorRateLimitWait, RekorV1, RekorV2,
-	Timestamp, RegistryAuth, RegistryRead, RegistryWrite,
-}
 
 // duration is left unregistered so only hosts that opt in via RegisterMetrics
 // gather it.
@@ -155,16 +152,16 @@ func FixedTransport(rt http.RoundTripper, name string) http.RoundTripper {
 	return Transport(rt, func(*http.Request) string { return name })
 }
 
-// RegistryTransport is Transport for an OCI registry client. Requests outside
-// the /v2/ API and the /v2/ ping are RegistryAuth, GET and HEAD are
-// RegistryRead, and everything else is RegistryWrite.
+// RegistryTransport is Transport for an OCI registry client. The /v2/ ping,
+// requests outside the /v2/ API and token exchanges are RegistryAuth. GET and
+// HEAD are RegistryRead, and everything else is RegistryWrite.
 func RegistryTransport(rt http.RoundTripper) http.RoundTripper {
 	return Transport(rt, classifyRegistry)
 }
 
 func classifyRegistry(req *http.Request) string {
 	path := req.URL.Path
-	if !strings.HasPrefix(path, "/v2/") || path == "/v2/" {
+	if !strings.HasPrefix(path, "/v2/") || path == "/v2/" || isTokenEndpoint(path) {
 		return RegistryAuth
 	}
 	switch req.Method {
@@ -173,6 +170,19 @@ func classifyRegistry(req *http.Request) string {
 	default:
 		return RegistryWrite
 	}
+}
+
+// isTokenEndpoint reports whether path is a token realm that sits under /v2/,
+// as on GCR and Artifact Registry (/v2/token). The registry client sends the
+// token exchange through the same transport as API requests. A manifest whose
+// tag is "token" or "auth" is still an API request.
+func isTokenEndpoint(path string) bool {
+	parts := strings.Split(strings.TrimSuffix(path, "/"), "/")
+	last := parts[len(parts)-1]
+	if last != "token" && last != "auth" {
+		return false
+	}
+	return len(parts) < 2 || parts[len(parts)-2] != "manifests"
 }
 
 type transport struct {

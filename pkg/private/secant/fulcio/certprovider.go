@@ -131,9 +131,12 @@ func (c *CachingCertProvider) GetCertificate(ctx context.Context, keypair sign.K
 
 		refreshing := e.refreshing
 		c.mu.Unlock()
+		waitDone := phase.Start(ctx, phase.FulcioWait)
 		select {
 		case <-refreshing:
+			waitDone()
 		case <-ctx.Done():
+			waitDone()
 			return nil, ctx.Err()
 		}
 		c.mu.Lock()

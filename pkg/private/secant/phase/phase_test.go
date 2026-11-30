@@ -122,6 +122,12 @@ func TestRegistryTransportClassifiesRequests(t *testing.T) {
 	for _, r := range []struct{ method, path string }{
 		{http.MethodGet, "/v2/"},
 		{http.MethodGet, "/token"},
+		// GCR and Artifact Registry keep their token realm under /v2/.
+		{http.MethodGet, "/v2/token"},
+		{http.MethodPost, "/v2/token"},
+		{http.MethodGet, "/v2/auth"},
+		// A tag named like a token endpoint is still a manifest read.
+		{http.MethodGet, "/v2/repo/manifests/token"},
 		{http.MethodGet, "/v2/repo/manifests/latest"},
 		{http.MethodHead, "/v2/repo/blobs/sha256:abc"},
 		{http.MethodGet, "/v2/repo/referrers/sha256:abc"},
@@ -145,7 +151,7 @@ func TestRegistryTransportClassifiesRequests(t *testing.T) {
 	}
 
 	stats := rec.Stats()
-	for name, calls := range map[string]int{RegistryAuth: 2, RegistryRead: 3, RegistryWrite: 3} {
+	for name, calls := range map[string]int{RegistryAuth: 5, RegistryRead: 4, RegistryWrite: 3} {
 		got := stats[name]
 		if got.Calls != calls {
 			t.Errorf("%s calls = %d, want %d", name, got.Calls, calls)

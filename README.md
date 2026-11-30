@@ -91,6 +91,7 @@ that splits its time between the services it calls. Set `TF_LOG=info` or
 |---|---|
 | `oidc_token` | Fetching the ID token to sign with. |
 | `fulcio` | One certificate request. Certificates are cached, so most operations have none. |
+| `fulcio_wait` | Time blocked on a certificate request another operation already has in flight. |
 | `sct_verify` | Checking the certificate's SCT on the legacy path. The first call may load keys from TUF. |
 | `rekor_rate_limit_wait` | Time blocked on the provider's own Rekor rate limiter. |
 | `rekor_v1`, `rekor_v2` | One transparency log upload, including retries. |
