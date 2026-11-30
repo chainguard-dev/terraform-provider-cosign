@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant"
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	"github.com/chainguard-dev/terraform-provider-oci/pkg/validators"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -132,6 +134,9 @@ func (r *SignResource) doSign(ctx context.Context, data *SignResourceModel) (str
 	if !r.popts.oidc.Enabled(ctx) {
 		return digest.String(), errors.New("no ambient credentials are available to sign with, skipping signing"), nil
 	}
+
+	ctx, rec := phase.NewContext(ctx)
+	defer logPhases(ctx, "cosign_sign", digest.String(), time.Now(), rec)
 
 	ctx, cancel := context.WithTimeout(ctx, r.popts.timeout)
 	defer cancel()

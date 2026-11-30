@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
 	"github.com/google/certificate-transparency-go/x509"
 
@@ -82,7 +83,9 @@ func NewSigner(provider OIDCProvider, fulcioClient api.LegacyClient) (*SignerVer
 }
 
 func (sv *SignerVerifier) refresh(ctx context.Context) error {
+	tokenDone := phase.Start(ctx, phase.OIDCToken)
 	idToken, err := sv.provider.Provide(ctx, "sigstore")
+	tokenDone()
 	if err != nil {
 		return err
 	}
@@ -115,10 +118,14 @@ func (sv *SignerVerifier) refresh(ctx context.Context) error {
 		SignedEmailAddress: proof,
 	}
 
+	certDone := phase.Start(ctx, phase.Fulcio)
 	resp, err := sv.fulcioClient.SigningCert(cr, tok.RawString)
+	certDone()
 	if err != nil {
 		return fmt.Errorf("retrieving cert: %w", err)
 	}
+
+	defer phase.Start(ctx, phase.SCTVerify)()
 
 	// Grab the PublicKeys for the CTFE, either from tuf or env.
 	pubKeys, err := cosign.GetCTLogPubs(ctx)

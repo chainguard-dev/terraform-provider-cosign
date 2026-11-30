@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/sigstore/sigstore-go/pkg/verify"
@@ -72,7 +73,9 @@ func NewSharedSigner(provider OIDCProvider, keypair sign.Keypair, certs sign.Cer
 // sharedCertChain returns the PEM-encoded certificate and chain to sign with
 // for the provider's current identity, from the shared certificate provider.
 func (sv *SignerVerifier) sharedCertChain(ctx context.Context) ([]byte, []byte, error) {
+	tokenDone := phase.Start(ctx, phase.OIDCToken)
 	idToken, err := sv.provider.Provide(ctx, "sigstore")
+	tokenDone()
 	if err != nil {
 		return nil, nil, fmt.Errorf("retrieving ID token: %w", err)
 	}

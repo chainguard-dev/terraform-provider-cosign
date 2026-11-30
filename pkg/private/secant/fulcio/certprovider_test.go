@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 )
 
@@ -329,5 +330,23 @@ func TestTokenIdentity(t *testing.T) {
 		if _, err := tokenIdentity(token); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
+	}
+}
+
+// TestCachingCertProviderRecordsFulcioPhase pins that only a real fetch counts
+// as a Fulcio call: a cache hit records nothing.
+func TestCachingCertProviderRecordsFulcioPhase(t *testing.T) {
+	c := NewCachingCertProvider(newFakeFulcio(t))
+	kp := newKeypair(t)
+	id := identity{"https://issuer.example", "subject"}
+
+	ctx, rec := phase.NewContext(t.Context())
+	for range 3 {
+		if _, err := c.GetCertificate(ctx, kp, &sign.CertificateProviderOptions{IDToken: testJWT(t, id)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := rec.Stats()[phase.Fulcio].Calls; got != 1 {
+		t.Errorf("fulcio calls = %d, want 1", got)
 	}
 }
