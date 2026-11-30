@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant"
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	stypes "github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
 	"github.com/chainguard-dev/terraform-provider-oci/pkg/validators"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -362,6 +364,9 @@ func (r *AttestResource) doAttest(ctx context.Context, arm *AttestResourceModel,
 
 		statements = append(statements, stmt)
 	}
+
+	ctx, rec := phase.NewContext(ctx)
+	defer logPhases(ctx, "cosign_attest", digest.String(), time.Now(), rec)
 
 	ctx, cancel := context.WithTimeout(ctx, r.popts.timeout)
 	defer cancel()

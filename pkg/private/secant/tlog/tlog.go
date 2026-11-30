@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	"github.com/cyberphone/json-canonicalization/go/src/webpki.org/jsoncanonicalizer"
 	"github.com/prometheus/client_golang/prometheus"
 	cbundle "github.com/sigstore/cosign/v3/pkg/cosign/bundle"
@@ -57,6 +58,7 @@ func (r *RateLimiter) Wait(ctx context.Context) error {
 	start := time.Now()
 	err := r.limiter.Wait(ctx)
 	rekorWaitSeconds.Observe(time.Since(start).Seconds())
+	phase.Observe(ctx, phase.RekorRateLimitWait, time.Since(start))
 	return err
 }
 
@@ -64,6 +66,7 @@ func (r *RateLimiter) WaitN(ctx context.Context, n int) error {
 	start := time.Now()
 	err := r.limiter.WaitN(ctx, n)
 	rekorWaitSeconds.Observe(time.Since(start).Seconds())
+	phase.Observe(ctx, phase.RekorRateLimitWait, time.Since(start))
 	return err
 }
 
@@ -73,6 +76,7 @@ const createLogEntryMaxAttempts = 5
 var createLogEntryInitialBackoff = 500 * time.Millisecond
 
 func Upload(ctx context.Context, rekorClient *client.Rekor, pe models.ProposedEntry) (*models.LogEntryAnon, error) {
+	defer phase.Start(ctx, phase.RekorV1)()
 	params := entries.NewCreateLogEntryParams()
 	params.SetProposedEntry(pe)
 	resp, err := createLogEntryWithRetry(ctx, func() (*entries.CreateLogEntryCreated, error) {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant"
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/fulcio"
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	rclient "github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/rekor/client"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/v1/google"
@@ -20,6 +21,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
 	"github.com/sigstore/fulcio/pkg/api"
@@ -203,6 +205,19 @@ func (p *ProviderOpts) getBundleSigner(fulcioURL, rekorURL string) (*secant.Bund
 
 func (p *ProviderOpts) withContext(ctx context.Context) []remote.Option {
 	return append([]remote.Option{remote.WithContext(ctx)}, p.ropts...)
+}
+
+// logPhases logs how the time of one sign or attest operation splits between
+// its phases (see the phase package), as <phase>_ms and <phase>_calls fields
+// next to the operation's wall time in total_ms. Calls that overlap each count
+// in full, so the phases can add up to more than total_ms. Time outside every
+// phase is local work: signing, hashing and encoding. It logs at info, so it
+// shows up with TF_LOG=info or TF_LOG_PROVIDER=info.
+func logPhases(ctx context.Context, operation, image string, start time.Time, rec *phase.Recorder) {
+	fields := rec.Fields()
+	fields["image"] = image
+	fields["total_ms"] = time.Since(start).Milliseconds()
+	tflog.Info(ctx, operation+" phase timings", fields)
 }
 
 func (p *Provider) Metadata(ctx context.Context, req provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -411,6 +426,8 @@ func (v DurationValidator) ValidateString(ctx context.Context, req validator.Str
 // resource's context and fail with "context canceled" once that one finished.
 func registryOptions(kc authn.Keychain, version string) ([]remote.Option, error) {
 	ropts := []remote.Option{
+		// Time registry requests by phase. See logPhases.
+		remote.WithTransport(phase.RegistryTransport(remote.DefaultTransport)),
 		remote.WithAuthFromKeychain(kc),
 		remote.WithUserAgent("terraform-provider-cosign/" + version),
 		// Registries throttle bursts of pushes (e.g. 429 Too Many Requests),

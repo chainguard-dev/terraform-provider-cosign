@@ -11,6 +11,7 @@ import (
 
 	rekordsse "github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/models/dsse"
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/models/intoto"
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/rekor"
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/tlog"
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
@@ -75,7 +76,10 @@ func attestConcurrencyLimit() int {
 // metrics call this once (typically with prometheus.DefaultRegisterer); the
 // Terraform provider never does, so its observations stay uncollected.
 func RegisterMetrics(r prometheus.Registerer) error {
-	return tlog.RegisterMetrics(r)
+	if err := tlog.RegisterMetrics(r); err != nil {
+		return err
+	}
+	return phase.RegisterMetrics(r)
 }
 
 // NewStatement generates a statement for use in Attest.

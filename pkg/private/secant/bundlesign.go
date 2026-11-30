@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/fulcio"
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -162,7 +163,9 @@ func (bs *BundleSigner) SignContent(ctx context.Context, content sign.Content) (
 	// The provider may return tokens for different identities depending on
 	// ctx, so the token is fetched per call. Providers cache their tokens,
 	// so this is cheap.
+	tokenDone := phase.Start(ctx, phase.OIDCToken)
 	idToken, err := bs.oidc.Provide(ctx, "sigstore")
+	tokenDone()
 	if err != nil {
 		return nil, fmt.Errorf("retrieving ID token: %w", err)
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
+	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -40,7 +42,7 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 				URL:       svc.URL,
 				Timeout:   30 * time.Second,
 				Retries:   1,
-				Transport: bs.transport,
+				Transport: phase.FixedTransport(bs.transport, phase.Timestamp),
 			}))
 		}
 	}
@@ -52,16 +54,21 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 			return nil, fmt.Errorf("selecting rekor logs: %w", err)
 		}
 		for _, svc := range svcs {
+			rekorPhase := phase.RekorV1
 			if svc.MajorAPIVersion == 2 {
 				usingRekorV2 = true
+				rekorPhase = phase.RekorV2
 			}
-			opts.TransparencyLogs = append(opts.TransparencyLogs, sign.NewRekor(&sign.RekorOptions{
-				BaseURL:   svc.URL,
-				Timeout:   90 * time.Second,
-				Retries:   1,
-				Version:   svc.MajorAPIVersion,
-				Transport: bs.transport,
-			}))
+			opts.TransparencyLogs = append(opts.TransparencyLogs, &timedTransparency{
+				phase: rekorPhase,
+				inner: sign.NewRekor(&sign.RekorOptions{
+					BaseURL:   svc.URL,
+					Timeout:   90 * time.Second,
+					Retries:   1,
+					Version:   svc.MajorAPIVersion,
+					Transport: bs.transport,
+				}),
+			})
 		}
 	}
 	// Rekor v2 does not timestamp entries, so a short-lived Fulcio
@@ -75,4 +82,15 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 		return nil, fmt.Errorf("error signing bundle: %w", err)
 	}
 	return protojson.Marshal(bundle)
+}
+
+// timedTransparency records each transparency log upload as one call of phase.
+type timedTransparency struct {
+	phase string
+	inner sign.Transparency
+}
+
+func (t *timedTransparency) GetTransparencyLogEntry(ctx context.Context, keyOrCertPEM []byte, b *protobundle.Bundle) error {
+	defer phase.Start(ctx, t.phase)()
+	return t.inner.GetTransparencyLogEntry(ctx, keyOrCertPEM, b)
 }
