@@ -28,7 +28,7 @@ require (
 	github.com/sigstore/fulcio v1.10.1
 	github.com/sigstore/policy-controller v0.15.2-0.20260824192639-d4c3f41c394a
 	github.com/sigstore/protobuf-specs v0.5.3-0.20261112181914-a84bc5ff572a
-	github.com/sigstore/rekor v1.6.2
+	github.com/sigstore/rekor v1.6.5
 	github.com/sigstore/sigstore v1.11.4
 	github.com/sigstore/sigstore-go v1.4.1
 	github.com/transparency-dev/merkle v0.0.2
