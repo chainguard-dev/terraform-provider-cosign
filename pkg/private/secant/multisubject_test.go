@@ -70,11 +70,11 @@ func bundlePayloads(t *testing.T, d name.Digest, predicateType string) [][]byte 
 	}
 	payloads := make([][]byte, 0, len(matching))
 	for _, m := range matching {
-		p, err := referrerDSSEPayload(d.Repository, m.Digest, nil)
+		b, err := readBundleReferrer(d.Repository, m.Digest, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		payloads = append(payloads, p)
+		payloads = append(payloads, b.payload)
 	}
 	return payloads
 }
@@ -733,6 +733,10 @@ func (b *blockingContentSigner) SignContent(ctx context.Context, _ sign.Content)
 	defer b.tracker.leave()
 	<-ctx.Done()
 	return nil, ctx.Err()
+}
+
+func (b *blockingContentSigner) signerIdentity(context.Context) (certIdentity, error) {
+	return certIdentity{}, errors.New("blockingContentSigner has no identity")
 }
 
 func (b *blockingContentSigner) inFlight() int {

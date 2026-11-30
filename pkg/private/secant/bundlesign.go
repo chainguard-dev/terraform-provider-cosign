@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"github.com/sigstore/cosign/v3/pkg/oci/walk"
 	ctypes "github.com/sigstore/cosign/v3/pkg/types"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
+	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"golang.org/x/sync/errgroup"
@@ -174,11 +176,59 @@ func (bs *BundleSigner) SignContent(ctx context.Context, content sign.Content) (
 	return bundle, nil
 }
 
+// signerIdentity returns the identity that SignContent would sign as for ctx,
+// read from the certificate the certificate provider returns for the current
+// token. The provider caches certificates per identity, so this is the same
+// certificate the next SignContent uses and costs no Fulcio request in steady
+// state. The keypair is not part of the identity: it is ephemeral per process,
+// so comparing keys would re-sign everything after each restart.
+func (bs *BundleSigner) signerIdentity(ctx context.Context) (certIdentity, error) {
+	idToken, err := bs.oidc.Provide(ctx, "sigstore")
+	if err != nil {
+		return certIdentity{}, fmt.Errorf("retrieving ID token: %w", err)
+	}
+	der, err := bs.certs.GetCertificate(ctx, bs.keypair, &sign.CertificateProviderOptions{IDToken: idToken})
+	if err != nil {
+		return certIdentity{}, fmt.Errorf("getting signing certificate: %w", err)
+	}
+	return certIdentityFromDER(der)
+}
+
 // contentSigner is the part of BundleSigner that the bundle signing paths
 // consume — the seam that lets tests drive the walk and the per-digest write
 // without Fulcio.
 type contentSigner interface {
 	SignContent(ctx context.Context, content sign.Content) ([]byte, error)
+	signerIdentity(ctx context.Context) (certIdentity, error)
+}
+
+// certIdentity is the identity a Fulcio certificate was issued to: its
+// subject alternative name and the OIDC issuer extension. It is what
+// cosign verify --certificate-identity and --certificate-oidc-issuer match.
+type certIdentity struct {
+	san, issuer string
+}
+
+func certIdentityFromDER(der []byte) (certIdentity, error) {
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return certIdentity{}, fmt.Errorf("parsing certificate: %w", err)
+	}
+	summary, err := certificate.SummarizeCertificate(cert)
+	if err != nil {
+		return certIdentity{}, fmt.Errorf("reading certificate identity: %w", err)
+	}
+	return certIdentity{san: summary.SubjectAlternativeName, issuer: summary.Issuer}, nil
+}
+
+// identityFunc resolves the current signer's identity on first use and
+// remembers it, so SKIPSAME asks for it only once a payload matches.
+type identityFunc func() (certIdentity, error)
+
+func lazyIdentity(ctx context.Context, signer contentSigner) identityFunc {
+	return sync.OnceValues(func() (certIdentity, error) {
+		return signer.signerIdentity(ctx)
+	})
 }
 
 // SignBundle signs container images using the cosign v3 bundle format
@@ -329,10 +379,11 @@ func signBundleStatement(ctx context.Context, conflict string, annotations map[s
 	// API, its own fallback-tag index), so the subjects resolve and are
 	// written independently of one another.
 	write := make([]bool, len(subjects))
+	identity := lazyIdentity(ctx, signer)
 	var resolve errgroup.Group
 	for i, s := range subjects {
 		resolve.Go(func() error {
-			shouldWrite, err := resolveBundleConflict(s.digest, ctypes.CosignSignPredicateType, payload, conflict, ropt, opts)
+			shouldWrite, err := resolveBundleConflict(s.digest, ctypes.CosignSignPredicateType, payload, conflict, identity, ropt, opts)
 			if err != nil {
 				return fmt.Errorf("resolving conflict for %q: %w", s.digest.String(), err)
 			}
@@ -429,6 +480,7 @@ func attestBundle(ctx context.Context, conflict string, statements []*types.Stat
 	}
 
 	shared := newSharedSigner(signer, attestConcurrencyLimit())
+	identity := lazyIdentity(ctx, signer)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(attestConcurrencyLimit())
 	for _, key := range subjects {
@@ -438,7 +490,7 @@ func attestBundle(ctx context.Context, conflict string, statements []*types.Stat
 			if err := gctx.Err(); err != nil {
 				return err
 			}
-			return attestBundleSubject(gctx, conflict, groups[key], shared, ropt, ociOpts)
+			return attestBundleSubject(gctx, conflict, groups[key], shared, identity, ropt, ociOpts)
 		})
 	}
 	return g.Wait()
@@ -528,7 +580,7 @@ func (s *sharedSigner) sign(ctx context.Context, payload []byte, occurrence int)
 // the subject's referrers, signs the statements that still need writing with
 // bounded overlap (see AttestConcurrency), and then writes the referrers one
 // at a time in statement order.
-func attestBundleSubject(ctx context.Context, conflict string, statements []*types.Statement, signer *sharedSigner, ropt []remote.Option, ociOpts []ociremote.Option) error {
+func attestBundleSubject(ctx context.Context, conflict string, statements []*types.Statement, signer *sharedSigner, identity identityFunc, ropt []remote.Option, ociOpts []ociremote.Option) error {
 	subject := statements[0].Digest
 
 	predicateTypes := make([]string, len(statements))
@@ -565,7 +617,7 @@ func attestBundleSubject(ctx context.Context, conflict string, statements []*typ
 			return fmt.Errorf("resolving conflict for %q: %w", subject.String(), err)
 		}
 		for i, stmt := range statements {
-			shouldWrite, deleted, err := supersedeBundleReferrers(subject, stmt.Payload, conflict, existing[predicateTypes[i]], ropt)
+			shouldWrite, deleted, err := supersedeBundleReferrers(subject, stmt.Payload, conflict, existing[predicateTypes[i]], identity, ropt)
 			if err != nil {
 				return fmt.Errorf("resolving conflict for %q: %w", subject.String(), err)
 			}
@@ -643,10 +695,13 @@ func attestBundleSubject(ctx context.Context, conflict string, statements []*typ
 // the existing referrers the write supersedes. REPLACE deletes every matching
 // referrer; SKIPSAME keeps one whose payload is byte-identical to the pending
 // write, or that already says the same about this digest (see
-// statementCovers), skipping the write, and deletes the rest. Both modes converge on a
+// statementCovers), and that was signed by identity, skipping the write, and
+// deletes the rest. The payload alone does not say who signed it (a sign
+// statement names only digests), so a bundle copied from another signer must
+// not stand in for ours. Both modes converge on a
 // single bundle per predicate type, so accumulation cannot outlive the next
 // write even on repositories whose retention never reaps referrer manifests.
-func resolveBundleConflict(digest name.Digest, predicateType string, newPayload []byte, conflict string, ropt []remote.Option, opts []ociremote.Option) (bool, error) {
+func resolveBundleConflict(digest name.Digest, predicateType string, newPayload []byte, conflict string, identity identityFunc, ropt []remote.Option, opts []ociremote.Option) (bool, error) {
 	switch conflict {
 	case "", Append:
 		return true, nil
@@ -660,7 +715,7 @@ func resolveBundleConflict(digest name.Digest, predicateType string, newPayload 
 		return false, err
 	}
 
-	shouldWrite, deleted, err := supersedeBundleReferrers(digest, newPayload, conflict, matching, ropt)
+	shouldWrite, deleted, err := supersedeBundleReferrers(digest, newPayload, conflict, matching, identity, ropt)
 	if err != nil {
 		return false, err
 	}
@@ -685,11 +740,11 @@ func resolveBundleConflict(digest name.Digest, predicateType string, newPayload 
 // (see resolveBundleConflict for the policy). It deletes the referrers the
 // write supersedes and returns whether to write, together with the digests it
 // deleted, for the caller to prune from a fallback-tag index.
-func supersedeBundleReferrers(digest name.Digest, newPayload []byte, conflict string, matching []v1.Descriptor, ropt []remote.Option) (bool, []v1.Hash, error) {
+func supersedeBundleReferrers(digest name.Digest, newPayload []byte, conflict string, matching []v1.Descriptor, identity identityFunc, ropt []remote.Option) (bool, []v1.Hash, error) {
 	var keep *v1.Hash
 	if conflict == SkipSame {
 		for _, m := range matching {
-			payload, err := referrerDSSEPayload(digest.Repository, m.Digest, ropt)
+			existing, err := readBundleReferrer(digest.Repository, m.Digest, ropt)
 			if err != nil {
 				// A stale referrers-index entry (e.g. Artifact Registry's index
 				// lagging a bulk deletion) describes a manifest that no longer
@@ -699,7 +754,16 @@ func supersedeBundleReferrers(digest name.Digest, newPayload []byte, conflict st
 				}
 				return false, nil, fmt.Errorf("reading referrer %s: %w", m.Digest, err)
 			}
-			if bytes.Equal(payload, newPayload) || statementCovers(payload, newPayload, digest) {
+			if !bytes.Equal(existing.payload, newPayload) && !statementCovers(existing.payload, newPayload, digest) {
+				continue
+			}
+			want, err := identity()
+			if err != nil {
+				return false, nil, fmt.Errorf("resolving signer identity: %w", err)
+			}
+			// A bundle without a readable Fulcio certificate (a key-signed or
+			// malformed one) is not ours either.
+			if have, err := certIdentityFromDER(existing.cert); err == nil && have == want {
 				d := m.Digest
 				keep = &d
 				break
@@ -945,40 +1009,52 @@ func referrerManifestInfo(repo name.Repository, descDigest v1.Hash, ropt []remot
 	return mf.ArtifactType, mf.Annotations, nil
 }
 
-// referrerDSSEPayload fetches the given referrer manifest, reads its first
-// layer (the protobuf bundle), and returns the bytes of the wrapped DSSE
-// envelope payload.
-func referrerDSSEPayload(repo name.Repository, descDigest v1.Hash, ropt []remote.Option) ([]byte, error) {
+// bundleReferrer is what SKIPSAME reads from an existing bundle referrer: the
+// DSSE envelope payload and the DER of the leaf signing certificate, nil when
+// the bundle carries none.
+type bundleReferrer struct {
+	payload, cert []byte
+}
+
+// readBundleReferrer fetches the given referrer manifest, reads its first
+// layer (the protobuf bundle), and returns the wrapped DSSE envelope payload
+// and the leaf certificate.
+func readBundleReferrer(repo name.Repository, descDigest v1.Hash, ropt []remote.Option) (bundleReferrer, error) {
 	ref := repo.Digest(descDigest.String())
 	img, err := remote.Image(ref, ropt...)
 	if err != nil {
-		return nil, fmt.Errorf("fetching referrer image: %w", err)
+		return bundleReferrer{}, fmt.Errorf("fetching referrer image: %w", err)
 	}
 	layers, err := img.Layers()
 	if err != nil {
-		return nil, fmt.Errorf("getting layers: %w", err)
+		return bundleReferrer{}, fmt.Errorf("getting layers: %w", err)
 	}
 	if len(layers) == 0 {
-		return nil, fmt.Errorf("referrer has no layers")
+		return bundleReferrer{}, fmt.Errorf("referrer has no layers")
 	}
 	rc, err := layers[0].Uncompressed()
 	if err != nil {
-		return nil, fmt.Errorf("opening layer: %w", err)
+		return bundleReferrer{}, fmt.Errorf("opening layer: %w", err)
 	}
 	defer rc.Close()
 
 	bundleBytes, err := io.ReadAll(rc)
 	if err != nil {
-		return nil, fmt.Errorf("reading bundle bytes: %w", err)
+		return bundleReferrer{}, fmt.Errorf("reading bundle bytes: %w", err)
 	}
 
 	var bundle protobundle.Bundle
 	if err := protojson.Unmarshal(bundleBytes, &bundle); err != nil {
-		return nil, fmt.Errorf("unmarshaling bundle: %w", err)
+		return bundleReferrer{}, fmt.Errorf("unmarshaling bundle: %w", err)
 	}
 	env := bundle.GetDsseEnvelope()
 	if env == nil {
-		return nil, fmt.Errorf("bundle has no DSSE envelope")
+		return bundleReferrer{}, fmt.Errorf("bundle has no DSSE envelope")
 	}
-	return env.Payload, nil
+	vm := bundle.GetVerificationMaterial()
+	cert := vm.GetCertificate().GetRawBytes()
+	if chain := vm.GetX509CertificateChain().GetCertificates(); cert == nil && len(chain) > 0 {
+		cert = chain[0].GetRawBytes()
+	}
+	return bundleReferrer{payload: env.Payload, cert: cert}, nil
 }

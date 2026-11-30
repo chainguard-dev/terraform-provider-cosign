@@ -12,15 +12,23 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	dsse "github.com/sigstore/protobuf-specs/gen/pb-go/dsse"
 	sgbundle "github.com/sigstore/sigstore-go/pkg/bundle"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // bundleWithDSSEPayload builds a minimal serialized sigstore bundle wrapping a
-// DSSE envelope, enough for the SKIPSAME comparison to round-trip without a
-// real signer.
-func bundleWithDSSEPayload(t *testing.T, payload []byte) []byte {
+// DSSE envelope and signed as defaultTestSigner, enough for the SKIPSAME
+// comparison to round-trip without a real signer.
+func bundleWithDSSEPayload(t testing.TB, payload []byte) []byte {
+	t.Helper()
+	return bundleWithDSSEPayloadAs(t, payload, defaultTestSigner)
+}
+
+// bundleWithDSSEPayloadAs is bundleWithDSSEPayload with a certificate for the
+// test identity named signer (see testCert), or none when signer is empty.
+func bundleWithDSSEPayloadAs(t testing.TB, payload []byte, signer string) []byte {
 	t.Helper()
 	b := &protobundle.Bundle{
 		MediaType: "application/vnd.dev.sigstore.bundle.v0.3+json",
@@ -30,6 +38,13 @@ func bundleWithDSSEPayload(t *testing.T, payload []byte) []byte {
 				PayloadType: "application/vnd.in-toto+json",
 			},
 		},
+	}
+	if signer != "" {
+		b.VerificationMaterial = &protobundle.VerificationMaterial{
+			Content: &protobundle.VerificationMaterial_Certificate{
+				Certificate: &protocommon.X509Certificate{RawBytes: testCert(t, signer)},
+			},
+		}
 	}
 	data, err := protojson.Marshal(b)
 	if err != nil {
@@ -82,7 +97,7 @@ func TestMatchingBundleReferrers_ManifestSourced(t *testing.T) {
 
 	// End-to-end REPLACE deletes every matching referrer (the caller then writes
 	// the single replacement). Afterwards nothing matches.
-	shouldWrite, err := resolveBundleConflict(subject, testPredicateType, []byte(`{"bundle":"three"}`), Replace, nil, opts)
+	shouldWrite, err := resolveBundleConflict(subject, testPredicateType, []byte(`{"bundle":"three"}`), Replace, nil, nil, opts)
 	if err != nil {
 		t.Fatalf("resolveBundleConflict(Replace): %v", err)
 	}
@@ -127,7 +142,7 @@ func TestResolveBundleConflict_SkipSame(t *testing.T) {
 
 	// Identical payload present: SKIPSAME must skip the write, keep the
 	// identical bundle, and delete the superseded one.
-	shouldWrite, err := resolveBundleConflict(subject, testPredicateType, payload, SkipSame, nil, opts)
+	shouldWrite, err := resolveBundleConflict(subject, testPredicateType, payload, SkipSame, testIdentity(t, defaultTestSigner), nil, opts)
 	if err != nil {
 		t.Fatalf("resolveBundleConflict(SkipSame, identical): %v", err)
 	}
@@ -141,14 +156,14 @@ func TestResolveBundleConflict_SkipSame(t *testing.T) {
 	if len(matching) != 1 {
 		t.Fatalf("expected the identical bundle to remain alone, got %d referrers", len(matching))
 	}
-	if kept, err := referrerDSSEPayload(subject.Repository, matching[0].Digest, nil); err != nil {
+	if kept, err := readBundleReferrer(subject.Repository, matching[0].Digest, nil); err != nil {
 		t.Fatalf("reading kept referrer: %v", err)
-	} else if !bytes.Equal(kept, payload) {
-		t.Errorf("kept payload: got = %s, want = %s", kept, payload)
+	} else if !bytes.Equal(kept.payload, payload) {
+		t.Errorf("kept payload: got = %s, want = %s", kept.payload, payload)
 	}
 
 	// Different payload: SKIPSAME must delete the prior and request the write.
-	shouldWrite, err = resolveBundleConflict(subject, testPredicateType, []byte(`{"_type":"differs"}`), SkipSame, nil, opts)
+	shouldWrite, err = resolveBundleConflict(subject, testPredicateType, []byte(`{"_type":"differs"}`), SkipSame, testIdentity(t, defaultTestSigner), nil, opts)
 	if err != nil {
 		t.Fatalf("resolveBundleConflict(SkipSame, different): %v", err)
 	}
@@ -208,7 +223,7 @@ func TestReplaceNoDangling(t *testing.T) {
 			ociOpts := []ociremote.Option{ociremote.WithRemoteOptions()}
 
 			// First write.
-			if _, err := resolveBundleConflict(subject, testPredicateType, bundleN(1), Replace, nil, ociOpts); err != nil {
+			if _, err := resolveBundleConflict(subject, testPredicateType, bundleN(1), Replace, nil, nil, ociOpts); err != nil {
 				t.Fatalf("first resolveBundleConflict: %v", err)
 			}
 			if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, nil); err != nil {
@@ -219,7 +234,7 @@ func TestReplaceNoDangling(t *testing.T) {
 			// fallback topology, pre-fix this fails inside commitSubjectReferrers
 			// because the fallback index still lists the referrer deleted by
 			// resolveBundleConflict.
-			if _, err := resolveBundleConflict(subject, testPredicateType, bundleN(2), Replace, nil, ociOpts); err != nil {
+			if _, err := resolveBundleConflict(subject, testPredicateType, bundleN(2), Replace, nil, nil, ociOpts); err != nil {
 				t.Fatalf("second resolveBundleConflict: %v", err)
 			}
 			if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, nil); err != nil {
@@ -510,7 +525,7 @@ func TestResolveBundleConflict_StaleReferrersIndex(t *testing.T) {
 	t.Run("replace tolerates ghost delete", func(t *testing.T) {
 		subject := stageStaleIndex(t)
 
-		shouldWrite, err := resolveBundleConflict(subject, testPredicateType, bundleN(2), Replace, nil, opts)
+		shouldWrite, err := resolveBundleConflict(subject, testPredicateType, bundleN(2), Replace, nil, nil, opts)
 		if err != nil {
 			t.Fatalf("resolveBundleConflict(Replace) on stale index: %v", err)
 		}
@@ -534,7 +549,7 @@ func TestResolveBundleConflict_StaleReferrersIndex(t *testing.T) {
 
 		// The ghost's payload was identical, but a deleted referrer cannot
 		// satisfy SKIPSAME — the write must proceed.
-		shouldWrite, err := resolveBundleConflict(subject, testPredicateType, payload, SkipSame, nil, opts)
+		shouldWrite, err := resolveBundleConflict(subject, testPredicateType, payload, SkipSame, testIdentity(t, defaultTestSigner), nil, opts)
 		if err != nil {
 			t.Fatalf("resolveBundleConflict(SkipSame) on stale index: %v", err)
 		}
