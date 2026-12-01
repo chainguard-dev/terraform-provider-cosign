@@ -22,12 +22,9 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
-	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
-	"github.com/sigstore/protobuf-specs/gen/pb-go/dsse"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // This file compares signing and attesting an image index and its per-platform
@@ -98,6 +95,7 @@ func benchLatencyFromEnv(tb testing.TB) benchLatency {
 // rate limiter, then is one timestamp and one Rekor entry; only the first also
 // waits for a Fulcio certificate.
 type benchSigner struct {
+	tb      testing.TB
 	lat     benchLatency
 	limiter *rate.Limiter // nil for none
 
@@ -128,15 +126,11 @@ func (s *benchSigner) SignContent(ctx context.Context, content sign.Content) ([]
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return protojson.Marshal(&protobundle.Bundle{
-		MediaType: "application/vnd.dev.sigstore.bundle.v0.3+json",
-		Content: &protobundle.Bundle_DsseEnvelope{
-			DsseEnvelope: &dsse.Envelope{
-				Payload:     data.Data,
-				PayloadType: "application/vnd.in-toto+json",
-			},
-		},
-	})
+	return bundleWithDSSEPayload(s.tb, data.Data), nil
+}
+
+func (s *benchSigner) signerIdentity(context.Context) (certIdentity, error) {
+	return testIdentity(s.tb, defaultTestSigner)()
 }
 
 // benchRegistry is an in-memory registry with the Referrers API that sleeps
@@ -218,7 +212,7 @@ func runBenchScenario(tb testing.TB, sc benchScenario, mode benchMode, lat bench
 	tb.Helper()
 	ctx := context.Background()
 	reg := newBenchRegistry(tb, lat.registry)
-	signer := &benchSigner{lat: lat}
+	signer := &benchSigner{tb: tb, lat: lat}
 	if lat.rekorQPS > 0 {
 		signer.limiter = rate.NewLimiter(rate.Limit(lat.rekorQPS), lat.rekorBurst)
 	}

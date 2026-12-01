@@ -3,12 +3,21 @@ package secant
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -22,10 +31,19 @@ import (
 )
 
 // fakeContentSigner stands in for BundleSigner: it wraps each DSSE payload it
-// is asked to sign in a minimal bundle and counts invocations.
+// is asked to sign in a minimal bundle with a certificate for identity
+// (defaultTestSigner when empty) and counts invocations.
 type fakeContentSigner struct {
-	t     *testing.T
-	calls int
+	t        *testing.T
+	identity string
+	calls    int
+}
+
+func (f *fakeContentSigner) name() string {
+	if f.identity == "" {
+		return defaultTestSigner
+	}
+	return f.identity
 }
 
 func (f *fakeContentSigner) SignContent(_ context.Context, content sign.Content) ([]byte, error) {
@@ -34,7 +52,71 @@ func (f *fakeContentSigner) SignContent(_ context.Context, content sign.Content)
 	if !ok {
 		f.t.Fatalf("SignContent() got content type %T, want *sign.DSSEData", content)
 	}
-	return bundleWithDSSEPayload(f.t, dsse.Data), nil
+	return bundleWithDSSEPayloadAs(f.t, dsse.Data, f.name()), nil
+}
+
+func (f *fakeContentSigner) signerIdentity(context.Context) (certIdentity, error) {
+	return testIdentity(f.t, f.name())()
+}
+
+// defaultTestSigner names the test identity that fakes sign as by default.
+const defaultTestSigner = "signer-a"
+
+const testOIDCIssuer = "https://issuer.test"
+
+var (
+	testCertsMu sync.Mutex
+	testCerts   = map[string][]byte{} // signer name -> DER
+)
+
+// testCert returns a self-signed certificate issued to the test identity
+// named signer: a URI SAN https://identity.test/<signer> and a Fulcio OIDC
+// issuer extension of testOIDCIssuer, the same for every call.
+func testCert(t testing.TB, signer string) []byte {
+	t.Helper()
+	testCertsMu.Lock()
+	defer testCertsMu.Unlock()
+	if der, ok := testCerts[signer]; ok {
+		return der
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, err := asn1.MarshalWithParams(testOIDCIssuer, "utf8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	san, err := url.Parse("https://identity.test/" + signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		URIs:         []*url.URL{san},
+		ExtraExtensions: []pkix.Extension{{
+			Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 8},
+			Value: issuer,
+		}},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testCerts[signer] = der
+	return der
+}
+
+// testIdentity returns the identity of testCert(t, signer).
+func testIdentity(t testing.TB, signer string) identityFunc {
+	t.Helper()
+	id, err := certIdentityFromDER(testCert(t, signer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() (certIdentity, error) { return id, nil }
 }
 
 // TestSignBundleWalksIndexChildren mirrors TestSign for the bundle path: the
@@ -175,11 +257,11 @@ func signBundleStatements(t *testing.T, d name.Digest) [][]byte {
 	}
 	payloads := make([][]byte, 0, len(matching))
 	for _, m := range matching {
-		p, err := referrerDSSEPayload(d.Repository, m.Digest, nil)
+		b, err := readBundleReferrer(d.Repository, m.Digest, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		payloads = append(payloads, p)
+		payloads = append(payloads, b.payload)
 	}
 	return payloads
 }
