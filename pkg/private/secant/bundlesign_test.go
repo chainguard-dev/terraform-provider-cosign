@@ -64,15 +64,20 @@ const defaultTestSigner = "signer-a"
 
 const testOIDCIssuer = "https://issuer.test"
 
-var testCerts sync.Map // signer name -> DER
+var (
+	testCertsMu sync.Mutex
+	testCerts   = map[string][]byte{} // signer name -> DER
+)
 
 // testCert returns a self-signed certificate issued to the test identity
 // named signer: a URI SAN https://identity.test/<signer> and a Fulcio OIDC
 // issuer extension of testOIDCIssuer, the same for every call.
 func testCert(t testing.TB, signer string) []byte {
 	t.Helper()
-	if der, ok := testCerts.Load(signer); ok {
-		return der.([]byte)
+	testCertsMu.Lock()
+	defer testCertsMu.Unlock()
+	if der, ok := testCerts[signer]; ok {
+		return der
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -100,8 +105,8 @@ func testCert(t testing.TB, signer string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actual, _ := testCerts.LoadOrStore(signer, der)
-	return actual.([]byte)
+	testCerts[signer] = der
+	return der
 }
 
 // testIdentity returns the identity of testCert(t, signer).
