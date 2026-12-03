@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	ggcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
 	intotov1 "github.com/in-toto/attestation/go/v1"
 	ctypes "github.com/sigstore/cosign/v3/pkg/types"
 	"github.com/sigstore/sigstore-go/pkg/sign"
@@ -90,10 +92,7 @@ func TestSignBundleDigestsSignsOnce(t *testing.T) {
 		t.Run(fmt.Sprintf("referrersSupport=%t", referrersSupport), func(t *testing.T) {
 			repo, rec := newRecordingTestRepo(t, referrersSupport)
 			digests := testDigests(t, repo, "a", 3)
-			subjects := make([]signSubject, 0, len(digests))
-			for _, d := range digests {
-				subjects = append(subjects, signSubject{digest: d})
-			}
+			subjects := testSubjects(t, digests)
 
 			signer := &fakeContentSigner{t: t}
 			if err := signBundleStatement(ctx, SkipSame, nil, signer, subjects, nil, nil); err != nil {
@@ -168,13 +167,7 @@ func TestSignBundleDigestsSharedChild(t *testing.T) {
 	fresh := testDigests(t, repo, "c", 2)
 	rebuiltDigests := []name.Digest{fresh[0], old[1], fresh[1]} // new index, same amd64, new arm64
 
-	var before, rebuilt []signSubject
-	for _, d := range old {
-		before = append(before, signSubject{digest: d})
-	}
-	for _, d := range rebuiltDigests {
-		rebuilt = append(rebuilt, signSubject{digest: d})
-	}
+	before, rebuilt := testSubjects(t, old), testSubjects(t, rebuiltDigests)
 
 	signer := &fakeContentSigner{t: t}
 	if err := signBundleStatement(ctx, SkipSame, nil, signer, before, nil, nil); err != nil {
@@ -334,10 +327,10 @@ func TestSignBundleDigestsSingleMatchesSignBundleDigest(t *testing.T) {
 	d := testDigests(t, repo, "d", 1)[0]
 
 	signer := &fakeContentSigner{t: t}
-	if err := signBundleDigest(ctx, SkipSame, nil, signer, d, nil, nil, nil); err != nil {
+	if err := signBundleDigest(ctx, SkipSame, nil, signer, d, testDescriptor(t, d), nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := signBundleStatement(ctx, SkipSame, nil, signer, []signSubject{{digest: d}}, nil, nil); err != nil {
+	if err := signBundleStatement(ctx, SkipSame, nil, signer, testSubjects(t, []name.Digest{d}), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if signer.calls != 1 {
@@ -350,7 +343,7 @@ func TestSignBundleDigestsRejectsRepeatedDigest(t *testing.T) {
 	d := testDigests(t, repo, "e", 1)[0]
 
 	signer := &fakeContentSigner{t: t}
-	err := signBundleStatement(context.Background(), SkipSame, nil, signer, []signSubject{{digest: d}, {digest: d}}, nil, nil)
+	err := signBundleStatement(context.Background(), SkipSame, nil, signer, testSubjects(t, []name.Digest{d, d}), nil, nil)
 	if err == nil {
 		t.Fatal("signBundleStatement() succeeded with a digest listed twice")
 	}
@@ -445,16 +438,35 @@ func TestNewMultiSubjectStatements(t *testing.T) {
 	})
 }
 
-// withSubjectDescriptors gives each statement a digest-only subject descriptor,
-// as callers attesting an unpushed subject do.
-func withSubjectDescriptors(t *testing.T, statements []*types.Statement) {
+// testDescriptor returns a full OCI descriptor for d, as a caller that built
+// the manifest but has not pushed it yet has. The media type and size are
+// made up: nothing reads the subject.
+func testDescriptor(t testing.TB, d name.Digest) v1.Descriptor {
+	t.Helper()
+	h, err := v1.NewHash(d.DigestStr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v1.Descriptor{MediaType: ggcrtypes.OCIManifestSchema1, Size: 1234, Digest: h}
+}
+
+// testSubjects pairs each digest with its testDescriptor.
+func testSubjects(t testing.TB, digests []name.Digest) []BundleSubject {
+	t.Helper()
+	subjects := make([]BundleSubject, 0, len(digests))
+	for _, d := range digests {
+		subjects = append(subjects, BundleSubject{Digest: d, Descriptor: testDescriptor(t, d)})
+	}
+	return subjects
+}
+
+// withSubjectDescriptors gives each statement a full subject descriptor, as
+// callers attesting an unpushed subject do.
+func withSubjectDescriptors(t testing.TB, statements []*types.Statement) {
 	t.Helper()
 	for _, stmt := range statements {
-		h, err := v1.NewHash(stmt.Digest.DigestStr())
-		if err != nil {
-			t.Fatal(err)
-		}
-		stmt.SubjectDescriptor = &v1.Descriptor{Digest: h}
+		desc := testDescriptor(t, stmt.Digest)
+		stmt.SubjectDescriptor = &desc
 	}
 }
 
@@ -601,10 +613,7 @@ func TestMultiSubjectStatementsVerifyOnEachSubject(t *testing.T) {
 
 	// Capture the sign statement SignBundleDigests produces.
 	capture := &fakeContentSigner{t: t}
-	subjects := make([]signSubject, 0, len(digests))
-	for _, d := range digests {
-		subjects = append(subjects, signSubject{digest: d})
-	}
+	subjects := testSubjects(t, digests)
 	if err := signBundleStatement(ctx, SkipSame, nil, capture, subjects, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -828,6 +837,115 @@ func TestAttestBundleAppendGoroutineCardinality(t *testing.T) {
 			// another, which leaves a window between them that this cannot pin.
 			if calls, _ := signer.tracker.snapshot(); tt.subjects == 1 && calls > limit {
 				t.Errorf("%d signatures started, want at most %d: none may start after cancellation", calls, limit)
+			}
+		})
+	}
+}
+
+// TestSignBundleDigestsPerSubjectDescriptors pins that each subject's referrer
+// carries that subject's own descriptor, verbatim, as an index and its
+// platform manifests have different media types and sizes, and that none of
+// them is read.
+func TestSignBundleDigestsPerSubjectDescriptors(t *testing.T) {
+	ctx := context.Background()
+
+	for _, referrersSupport := range []bool{true, false} {
+		t.Run(fmt.Sprintf("referrersSupport=%t", referrersSupport), func(t *testing.T) {
+			repo, rec := newRecordingTestRepo(t, referrersSupport)
+			digests := testDigests(t, repo, "7", 3)
+			subjects := testSubjects(t, digests)
+			subjects[0].Descriptor.MediaType = ggcrtypes.OCIImageIndex
+			for i := range subjects {
+				subjects[i].Descriptor.Size = int64(1000 + i)
+			}
+			subjects[1].Descriptor.Platform = &v1.Platform{OS: "linux", Architecture: "amd64"}
+
+			signer := &fakeContentSigner{t: t}
+			if err := signBundleStatement(ctx, SkipSame, nil, signer, subjects, nil, nil); err != nil {
+				t.Fatalf("signBundleStatement() = %v", err)
+			}
+			if signer.calls != 1 {
+				t.Errorf("got %d sign operations, want 1", signer.calls)
+			}
+			for _, s := range subjects {
+				got := signBundleSubjects(t, s.Digest)
+				if len(got) != 1 {
+					t.Fatalf("got %d sign referrers for %s, want 1", len(got), s.Digest)
+				}
+				if got[0] == nil || !reflect.DeepEqual(*got[0], s.Descriptor) {
+					t.Errorf("referrer subject for %s = %+v, want %+v", s.Digest, got[0], s.Descriptor)
+				}
+				if reads := rec.subjectRequests(s.Digest, http.MethodGet, http.MethodHead); len(reads) != 0 {
+					t.Errorf("subject manifest %s was read: %v", s.Digest, reads)
+				}
+			}
+		})
+	}
+}
+
+// TestBundleSigningRejectsIncompleteSubjectDescriptor pins that a digest-only
+// subject descriptor, which is not a valid OCI descriptor and breaks oras copy
+// --recursive, fails both bundle signing paths before anything is signed, so
+// no transparency-log entry is spent on a bundle that cannot be written.
+func TestBundleSigningRejectsIncompleteSubjectDescriptor(t *testing.T) {
+	ctx := context.Background()
+	repo := newTestRepo(t, true)
+	digests := testDigests(t, repo, "8", 2)
+
+	digestOnly := func(d name.Digest) v1.Descriptor {
+		desc := testDescriptor(t, d)
+		return v1.Descriptor{Digest: desc.Digest}
+	}
+	noSize := func(d name.Digest) v1.Descriptor {
+		desc := testDescriptor(t, d)
+		desc.Size = 0
+		return desc
+	}
+
+	for _, tt := range []struct {
+		name string
+		bad  func(name.Digest) v1.Descriptor
+	}{
+		{"digest only", digestOnly},
+		{"zero size", noSize},
+	} {
+		t.Run("sign "+tt.name, func(t *testing.T) {
+			// A valid first subject must not get signed or written either.
+			subjects := testSubjects(t, digests)
+			subjects[1].Descriptor = tt.bad(digests[1])
+			signer := &fakeContentSigner{t: t}
+			if err := signBundleStatement(ctx, SkipSame, nil, signer, subjects, nil, nil); err == nil {
+				t.Fatal("signBundleStatement() succeeded")
+			}
+			if signer.calls != 0 {
+				t.Errorf("got %d sign operations, want 0", signer.calls)
+			}
+			for _, d := range digests {
+				if got := len(signBundleSubjects(t, d)); got != 0 {
+					t.Errorf("got %d sign referrers for %s, want 0", got, d)
+				}
+			}
+		})
+
+		t.Run("attest "+tt.name, func(t *testing.T) {
+			statements, err := NewMultiSubjectStatements(digests, strings.NewReader(`{}`), testPredicateType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			withSubjectDescriptors(t, statements)
+			bad := tt.bad(digests[1])
+			statements[1].SubjectDescriptor = &bad
+			signer := &fakeContentSigner{t: t}
+			if err := attestBundle(ctx, SkipSame, statements, signer, nil); err == nil {
+				t.Fatal("attestBundle() succeeded")
+			}
+			if signer.calls != 0 {
+				t.Errorf("got %d sign operations, want 0", signer.calls)
+			}
+			for _, d := range digests {
+				if got := len(bundlePayloads(t, d, testPredicateType)); got != 0 {
+					t.Errorf("got %d attestation referrers for %s, want 0", got, d)
+				}
 			}
 		})
 	}

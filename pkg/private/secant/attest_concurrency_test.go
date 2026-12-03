@@ -15,7 +15,6 @@ import (
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/sigstore/cosign/v3/pkg/oci"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	"github.com/sigstore/rekor/pkg/generated/client"
@@ -322,14 +321,8 @@ func TestAttestBundleSignsPredicateTypesConcurrently(t *testing.T) {
 			// Never pushed, as in apkoaas, so the statements carry the subject
 			// descriptor verbatim.
 			digest := repo.Digest("sha256:" + strings.Repeat("c", 64))
-			h, err := v1.NewHash(digest.DigestStr())
-			if err != nil {
-				t.Fatal(err)
-			}
 			statements := newStatementsForDigest(t, digest, []string{"spdx", "cyclonedx", "custom"})
-			for _, stmt := range statements {
-				stmt.SubjectDescriptor = &v1.Descriptor{Digest: h}
-			}
+			withSubjectDescriptors(t, statements)
 			want := []string{
 				"https://cosign.sigstore.dev/attestation/v1",
 				"https://cyclonedx.org/bom",
@@ -400,14 +393,8 @@ func TestAttestBundleRejectsDuplicatePredicateTypes(t *testing.T) {
 	ctx := context.Background()
 	repo := newTestRepo(t, false)
 	digest := repo.Digest("sha256:" + strings.Repeat("f", 64))
-	h, err := v1.NewHash(digest.DigestStr())
-	if err != nil {
-		t.Fatal(err)
-	}
 	statements := newStatementsForDigest(t, digest, []string{"spdx", "spdx"})
-	for _, stmt := range statements {
-		stmt.SubjectDescriptor = &v1.Descriptor{Digest: h}
-	}
+	withSubjectDescriptors(t, statements)
 
 	signer := &slowContentSigner{}
 	signer.t = t
@@ -440,11 +427,8 @@ func TestAttestBundleRetryAfterConflictError(t *testing.T) {
 	ctx := context.Background()
 	repo := newTestRepo(t, false)
 	digest := repo.Digest("sha256:" + strings.Repeat("9", 64))
-	h, err := v1.NewHash(digest.DigestStr())
-	if err != nil {
-		t.Fatal(err)
-	}
-	subject := &v1.Descriptor{Digest: h}
+	desc := testDescriptor(t, digest)
+	subject := &desc
 	statements := newStatementsForDigest(t, digest, []string{"spdx", "cyclonedx"})
 	for _, stmt := range statements {
 		stmt.SubjectDescriptor = subject

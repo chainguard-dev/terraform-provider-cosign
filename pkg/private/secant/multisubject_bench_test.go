@@ -19,7 +19,6 @@ import (
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	"github.com/sigstore/sigstore-go/pkg/sign"
@@ -251,13 +250,7 @@ func runBenchScenario(tb testing.TB, sc benchScenario, mode benchMode, lat bench
 			return stmts
 		}
 		attestOp := func(statements []*types.Statement) func() error {
-			for _, stmt := range statements {
-				h, err := v1.NewHash(stmt.Digest.DigestStr())
-				if err != nil {
-					tb.Fatal(err)
-				}
-				stmt.SubjectDescriptor = &v1.Descriptor{Digest: h}
-			}
+			withSubjectDescriptors(tb, statements)
 			return func() error { return attestBundle(ctx, SkipSame, statements, signer, ropt) }
 		}
 
@@ -266,7 +259,7 @@ func runBenchScenario(tb testing.TB, sc benchScenario, mode benchMode, lat bench
 			// One sign operation walks the index and its manifests in turn.
 			ops = append(ops, func() error {
 				for _, d := range digests {
-					if err := signBundleDigest(ctx, SkipSame, nil, signer, d, nil, ropt, ociOpts); err != nil {
+					if err := signBundleDigest(ctx, SkipSame, nil, signer, d, testDescriptor(tb, d), ropt, ociOpts); err != nil {
 						return err
 					}
 				}
@@ -281,10 +274,7 @@ func runBenchScenario(tb testing.TB, sc benchScenario, mode benchMode, lat bench
 				ops = append(ops, attestOp(statements))
 			}
 		case sharedProvenance, sharedAll:
-			subjects := make([]signSubject, 0, len(digests))
-			for _, d := range digests {
-				subjects = append(subjects, signSubject{digest: d})
-			}
+			subjects := testSubjects(tb, digests)
 			ops = append(ops, func() error {
 				return signBundleStatement(ctx, SkipSame, nil, signer, subjects, ropt, ociOpts)
 			})
