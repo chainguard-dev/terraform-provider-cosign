@@ -24,7 +24,7 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/secure-systems-lab/go-securesystemslib v0.11.1
-	github.com/sigstore/cosign/v3 v3.1.5
+	github.com/sigstore/cosign/v3 v3.1.6
 	github.com/sigstore/fulcio v1.10.2
 	github.com/sigstore/policy-controller v0.15.2-0.20260824192639-d4c3f41c394a
 	github.com/sigstore/protobuf-specs v0.5.3-0.20261112181914-a84bc5ff572a
