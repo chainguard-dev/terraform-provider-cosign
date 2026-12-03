@@ -130,9 +130,9 @@ func TestWriteBundleReferrerParity(t *testing.T) {
 	}
 }
 
-// TestWriteBundleReferrerVerbatimSubject covers the synthetic-subject path: the
-// subject manifest exists nowhere, and the caller-supplied descriptor must appear
-// in the referrer manifest exactly as given.
+// TestWriteBundleReferrerVerbatimSubject covers the caller-supplied subject
+// path: the subject manifest exists nowhere, and the caller-supplied descriptor
+// must appear in the referrer manifest exactly as given.
 func TestWriteBundleReferrerVerbatimSubject(t *testing.T) {
 	repo := setupTestRepo(t)
 	d := repo.Digest("sha256:" + strings.Repeat("ab", 32))
@@ -144,6 +144,7 @@ func TestWriteBundleReferrerVerbatimSubject(t *testing.T) {
 	subject := &v1.Descriptor{
 		MediaType: types.OCIManifestSchema1,
 		Digest:    h,
+		Size:      1234,
 	}
 
 	if err := writeBundleReferrer(d, testBundleBytes, testPredicateType, subject, nil); err != nil {
@@ -158,17 +159,6 @@ func TestWriteBundleReferrerVerbatimSubject(t *testing.T) {
 	var got referrerManifest
 	if err := json.Unmarshal(raws[0], &got); err != nil {
 		t.Fatal(err)
-	}
-
-	// The synthetic descriptor must serialize an explicit zero size.
-	var rawFields struct {
-		Subject map[string]json.RawMessage `json:"subject"`
-	}
-	if err := json.Unmarshal(raws[0], &rawFields); err != nil {
-		t.Fatal(err)
-	}
-	if size, ok := rawFields.Subject["size"]; !ok || string(size) != "0" {
-		t.Errorf("expected explicit \"size\":0 in subject descriptor: %s", raws[0])
 	}
 
 	bundleMediaType, err := sgbundle.MediaTypeString("0.3")
@@ -291,29 +281,56 @@ func TestNewReferrerManifest(t *testing.T) {
 	}
 }
 
-// TestWriteBundleReferrerSubjectDigestMismatch verifies that a caller-supplied
-// descriptor whose digest differs from the target digest is rejected: the
-// registry would index the referrer under the descriptor's digest, making it
-// undiscoverable via the digest being attested.
-func TestWriteBundleReferrerSubjectDigestMismatch(t *testing.T) {
-	repo := setupTestRepo(t)
-	d := repo.Digest("sha256:" + strings.Repeat("ab", 32))
-
-	h, err := v1.NewHash("sha256:" + strings.Repeat("ef", 32))
+// TestWriteBundleReferrerRejectsInvalidSubject verifies that a caller-supplied
+// descriptor is rejected, and nothing is written for it, when it names another
+// digest (the registry would index the referrer under that digest, making it
+// undiscoverable via the digest being attested) or lacks the media type or size
+// the OCI spec requires (oras copy --recursive fails on such a subject).
+func TestWriteBundleReferrerRejectsInvalidSubject(t *testing.T) {
+	d0 := "sha256:" + strings.Repeat("ab", 32)
+	h, err := v1.NewHash(d0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	subject := &v1.Descriptor{
-		MediaType: types.OCIManifestSchema1,
-		Digest:    h,
+	other, err := v1.NewHash("sha256:" + strings.Repeat("ef", 32))
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	err = writeBundleReferrer(d, testBundleBytes, testPredicateType, subject, nil)
-	if err == nil {
-		t.Fatal("expected error for mismatched subject descriptor digest, got nil")
-	}
-	if !strings.Contains(err.Error(), "does not match") {
-		t.Errorf("unexpected error: %v", err)
+	for _, tt := range []struct {
+		name    string
+		subject v1.Descriptor
+		want    string
+	}{{
+		name:    "digest mismatch",
+		subject: v1.Descriptor{MediaType: types.OCIManifestSchema1, Digest: other, Size: 1234},
+		want:    "does not match",
+	}, {
+		name:    "digest only",
+		subject: v1.Descriptor{Digest: h},
+		want:    "no media type",
+	}, {
+		name:    "no media type",
+		subject: v1.Descriptor{Digest: h, Size: 1234},
+		want:    "no media type",
+	}, {
+		name:    "zero size",
+		subject: v1.Descriptor{MediaType: types.OCIManifestSchema1, Digest: h},
+		want:    "has size 0",
+	}} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := setupTestRepo(t)
+			d := repo.Digest(d0)
+			err := writeBundleReferrer(d, testBundleBytes, testPredicateType, &tt.subject, nil)
+			if err == nil {
+				t.Fatal("writeBundleReferrer() succeeded")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("writeBundleReferrer() = %v, want an error containing %q", err, tt.want)
+			}
+			if got := len(referrerManifests(t, d)); got != 0 {
+				t.Errorf("got %d referrers, want 0", got)
+			}
+		})
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	intotov1 "github.com/in-toto/attestation/go/v1"
@@ -348,7 +350,8 @@ func assertOneSignBundle(t *testing.T, d name.Digest) {
 // TestSignBundleDigestSignsUnpushedSubjectWithoutFetching pins the contract
 // that distinguishes SignBundleDigest from SignBundle: it signs a digest whose
 // manifest is not in the registry yet and never reads the subject manifest,
-// so a caller may sign while the push is still in flight.
+// so a caller may sign while the push is still in flight. The referrer's
+// subject is the caller's descriptor, verbatim.
 func TestSignBundleDigestSignsUnpushedSubjectWithoutFetching(t *testing.T) {
 	ctx := context.Background()
 
@@ -361,24 +364,32 @@ func TestSignBundleDigestSignsUnpushedSubjectWithoutFetching(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			h, err := img.Digest()
+			desc, err := partial.Descriptor(img)
 			if err != nil {
 				t.Fatal(err)
 			}
-			d := repo.Digest(h.String())
+			// Fields a registry HEAD would not return, so the assertion below
+			// tells verbatim apart from resolved.
+			desc.Annotations = map[string]string{"org.example": "verbatim"}
+			d := repo.Digest(desc.Digest.String())
 
 			signer := &fakeContentSigner{t: t}
-			if err := signBundleDigest(ctx, SkipSame, nil, signer, d, nil, nil, nil); err != nil {
+			if err := signBundleDigest(ctx, SkipSame, nil, signer, d, *desc, nil, nil); err != nil {
 				t.Fatalf("signBundleDigest() = %v", err)
 			}
 			assertOneSignBundle(t, d)
+			for _, s := range signBundleSubjects(t, d) {
+				if s == nil || !reflect.DeepEqual(*s, *desc) {
+					t.Errorf("referrer subject = %+v, want %+v", s, *desc)
+				}
+			}
 			if signer.calls != 1 {
 				t.Errorf("got %d sign operations, want 1", signer.calls)
 			}
 
 			// A SKIPSAME re-run finds the bundle in place and signs nothing.
 			signer.calls = 0
-			if err := signBundleDigest(ctx, SkipSame, nil, signer, d, nil, nil, nil); err != nil {
+			if err := signBundleDigest(ctx, SkipSame, nil, signer, d, *desc, nil, nil); err != nil {
 				t.Fatalf("signBundleDigest() re-run = %v", err)
 			}
 			if signer.calls != 0 {
@@ -388,7 +399,7 @@ func TestSignBundleDigestSignsUnpushedSubjectWithoutFetching(t *testing.T) {
 
 			// REPLACE re-signs and still converges on one bundle.
 			signer.calls = 0
-			if err := signBundleDigest(ctx, Replace, nil, signer, d, nil, nil, nil); err != nil {
+			if err := signBundleDigest(ctx, Replace, nil, signer, d, *desc, nil, nil); err != nil {
 				t.Fatalf("signBundleDigest() REPLACE = %v", err)
 			}
 			if signer.calls != 1 {
@@ -426,7 +437,7 @@ func TestSignBundleDigestDoesNotWalkIndex(t *testing.T) {
 	if err := remote.WriteIndex(repo.Tag("latest"), idx); err != nil {
 		t.Fatal(err)
 	}
-	h, err := idx.Digest()
+	desc, err := partial.Descriptor(idx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +445,7 @@ func TestSignBundleDigestDoesNotWalkIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := repo.Digest(h.String())
+	d := repo.Digest(desc.Digest.String())
 	children := make([]name.Digest, 0, len(im.Manifests))
 	for _, m := range im.Manifests {
 		children = append(children, repo.Digest(m.Digest.String()))
@@ -444,7 +455,7 @@ func TestSignBundleDigestDoesNotWalkIndex(t *testing.T) {
 	rec.reset()
 
 	signer := &fakeContentSigner{t: t}
-	if err := signBundleDigest(ctx, SkipSame, nil, signer, d, nil, nil, nil); err != nil {
+	if err := signBundleDigest(ctx, SkipSame, nil, signer, d, *desc, nil, nil); err != nil {
 		t.Fatalf("signBundleDigest() = %v", err)
 	}
 	assertOneSignBundle(t, d)

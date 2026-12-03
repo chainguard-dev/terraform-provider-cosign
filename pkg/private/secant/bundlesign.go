@@ -271,7 +271,7 @@ func signBundle(ctx context.Context, conflict string, annotations map[string]any
 			if err != nil {
 				return fmt.Errorf("describing entity: %w", err)
 			}
-			return signBundleDigest(ctx, conflict, annotations, signer, ref.Context().Digest(subjectDesc.Digest.String()), subjectDesc, ropt, opts)
+			return signBundleDigest(ctx, conflict, annotations, signer, ref.Context().Digest(subjectDesc.Digest.String()), *subjectDesc, ropt, opts)
 		}); err != nil {
 			return fmt.Errorf("recursively signing: %w", err)
 		}
@@ -282,62 +282,60 @@ func signBundle(ctx context.Context, conflict string, annotations map[string]any
 
 // SignBundleDigest signs exactly the given digest with a sign-predicate
 // bundle written as an OCI referrer, without recursing into an index's
-// children. Because the subject manifest is never fetched — the referrer's
-// subject descriptor is synthesized from the digest — the digest does not
-// need to exist in the registry yet. conflict has the same semantics as
-// SignBundle.
-func SignBundleDigest(ctx context.Context, conflict string, annotations map[string]any, signer *BundleSigner, digest name.Digest, ropt []remote.Option) error {
+// children. desc is the subject's full OCI descriptor and is written verbatim
+// as the referrer's subject, so the subject manifest is never fetched and
+// need not exist in the registry yet. desc must name digest and carry the
+// manifest's media type and size: a digest-only descriptor is not a valid OCI
+// descriptor, and tools such as oras copy fail on it. conflict has the same
+// semantics as SignBundle.
+func SignBundleDigest(ctx context.Context, conflict string, annotations map[string]any, signer *BundleSigner, digest name.Digest, desc v1.Descriptor, ropt []remote.Option) error {
 	opts := []ociremote.Option{ociremote.WithRemoteOptions(ropt...)}
-	return signBundleDigest(ctx, conflict, annotations, signer, digest, nil, ropt, opts)
+	return signBundleDigest(ctx, conflict, annotations, signer, digest, desc, ropt, opts)
 }
 
-// SignBundleDigests signs the given digests with a single sign-predicate
-// statement that names all of them as subjects, in the order given, and
-// writes the resulting bundle as an OCI referrer of each digest. The whole set
-// costs one signature and one transparency-log entry instead of one per
-// digest, and the bundle verifies on any of the digests: a verifier accepts an
-// in-toto statement when the artifact is among its subjects.
+// BundleSubject is one manifest for SignBundleDigests to sign: its digest,
+// which also names the repository the referrer is written to, and its full
+// OCI descriptor, written verbatim as the referrer's subject. Descriptor must
+// name Digest and carry the manifest's media type and size.
+type BundleSubject struct {
+	Digest     name.Digest
+	Descriptor v1.Descriptor
+}
+
+// SignBundleDigests signs the given subjects with a single sign-predicate
+// statement that names all of them, in the order given, and writes the
+// resulting bundle as an OCI referrer of each subject. The whole set costs one
+// signature and one transparency-log entry instead of one per subject, and the
+// bundle verifies on any of the digests: a verifier accepts an in-toto
+// statement when the artifact is among its subjects.
 //
-// It is meant for digests that are signed together and for the same reason,
+// It is meant for manifests that are signed together and for the same reason,
 // such as an image index and its per-platform manifests. Everyone who can read
 // the signature on one digest learns the others.
 //
 // Like SignBundleDigest it does not recurse into an index's children and never
-// fetches the subjects, so they need not exist in the registry yet. conflict
-// applies to each digest on its own: with SKIPSAME a digest that already
-// carries a sign statement naming it is left alone, even when that statement
-// names different siblings (see statementCovers), and nothing is signed when
-// that holds for all of them. A single digest behaves exactly like
-// SignBundleDigest.
-func SignBundleDigests(ctx context.Context, conflict string, annotations map[string]any, signer *BundleSigner, digests []name.Digest, ropt []remote.Option) error {
+// fetches the subjects, so they need not exist in the registry yet. Every
+// subject is validated before anything is signed. conflict applies to each
+// subject on its own: with SKIPSAME a digest that already carries a sign
+// statement naming it is left alone, even when that statement names different
+// siblings (see statementCovers), and nothing is signed when that holds for
+// all of them. A single subject behaves exactly like SignBundleDigest.
+func SignBundleDigests(ctx context.Context, conflict string, annotations map[string]any, signer *BundleSigner, subjects []BundleSubject, ropt []remote.Option) error {
 	opts := []ociremote.Option{ociremote.WithRemoteOptions(ropt...)}
-	subjects := make([]signSubject, 0, len(digests))
-	for _, d := range digests {
-		subjects = append(subjects, signSubject{digest: d})
-	}
 	return signBundleStatement(ctx, conflict, annotations, signer, subjects, ropt, opts)
 }
 
-// signSubject is one digest to sign. desc, when non-nil, is used verbatim as
-// the referrer's subject descriptor; nil synthesizes a digest-only one.
-// Neither reads the subject.
-type signSubject struct {
-	digest name.Digest
-	desc   *v1.Descriptor
-}
-
 // signBundleDigest signs exactly one digest with a sign-predicate bundle,
-// applying the conflict policy against its existing referrers. subjectDesc,
-// when non-nil, is used verbatim as the referrer's subject descriptor; nil
-// synthesizes a digest-only one. Neither reads the subject.
-func signBundleDigest(ctx context.Context, conflict string, annotations map[string]any, signer contentSigner, digest name.Digest, subjectDesc *v1.Descriptor, ropt []remote.Option, opts []ociremote.Option) error {
-	return signBundleStatement(ctx, conflict, annotations, signer, []signSubject{{digest: digest, desc: subjectDesc}}, ropt, opts)
+// applying the conflict policy against its existing referrers. subjectDesc is
+// used verbatim as the referrer's subject descriptor; the subject is not read.
+func signBundleDigest(ctx context.Context, conflict string, annotations map[string]any, signer contentSigner, digest name.Digest, subjectDesc v1.Descriptor, ropt []remote.Option, opts []ociremote.Option) error {
+	return signBundleStatement(ctx, conflict, annotations, signer, []BundleSubject{{Digest: digest, Descriptor: subjectDesc}}, ropt, opts)
 }
 
 // signBundleStatement signs one sign-predicate statement naming every subject
 // and writes the bundle as a referrer of each subject that the conflict policy
 // says needs it. The statement is signed at most once.
-func signBundleStatement(ctx context.Context, conflict string, annotations map[string]any, signer contentSigner, subjects []signSubject, ropt []remote.Option, opts []ociremote.Option) error {
+func signBundleStatement(ctx context.Context, conflict string, annotations map[string]any, signer contentSigner, subjects []BundleSubject, ropt []remote.Option, opts []ociremote.Option) error {
 	if len(subjects) == 0 {
 		return nil
 	}
@@ -347,19 +345,23 @@ func signBundleStatement(ctx context.Context, conflict string, annotations map[s
 		return fmt.Errorf("converting annotations to protobuf struct: %w", err)
 	}
 
-	hashes := make([]v1.Hash, len(subjects))
 	descriptors := make([]*intotov1.ResourceDescriptor, len(subjects))
 	seen := make(map[string]struct{}, len(subjects))
 	for i, s := range subjects {
-		h, err := v1.NewHash(s.digest.DigestStr())
+		h, err := v1.NewHash(s.Digest.DigestStr())
 		if err != nil {
-			return fmt.Errorf("parsing digest %q: %w", s.digest.String(), err)
+			return fmt.Errorf("parsing digest %q: %w", s.Digest.String(), err)
 		}
-		if _, ok := seen[s.digest.String()]; ok {
-			return fmt.Errorf("digest %q listed more than once", s.digest.String())
+		if _, ok := seen[s.Digest.String()]; ok {
+			return fmt.Errorf("digest %q listed more than once", s.Digest.String())
 		}
-		seen[s.digest.String()] = struct{}{}
-		hashes[i] = h
+		seen[s.Digest.String()] = struct{}{}
+		// Checked here as well as in writeBundleReferrer so that a bad
+		// descriptor fails before a signature and its transparency-log entry
+		// are spent.
+		if err := validateSubjectDescriptor(s.Digest, &s.Descriptor); err != nil {
+			return err
+		}
 		descriptors[i] = &intotov1.ResourceDescriptor{
 			Digest:      map[string]string{h.Algorithm: h.Hex},
 			Annotations: annoStruct,
@@ -386,9 +388,9 @@ func signBundleStatement(ctx context.Context, conflict string, annotations map[s
 	var resolve errgroup.Group
 	for i, s := range subjects {
 		resolve.Go(func() error {
-			shouldWrite, err := resolveBundleConflict(s.digest, ctypes.CosignSignPredicateType, payload, conflict, identity, ropt, opts)
+			shouldWrite, err := resolveBundleConflict(s.Digest, ctypes.CosignSignPredicateType, payload, conflict, identity, ropt, opts)
 			if err != nil {
-				return fmt.Errorf("resolving conflict for %q: %w", s.digest.String(), err)
+				return fmt.Errorf("resolving conflict for %q: %w", s.Digest.String(), err)
 			}
 			write[i] = shouldWrite
 			return nil
@@ -417,12 +419,8 @@ func signBundleStatement(ctx context.Context, conflict string, annotations map[s
 			continue
 		}
 		writes.Go(func() error {
-			subjectDesc := s.desc
-			if subjectDesc == nil {
-				subjectDesc = &v1.Descriptor{Digest: hashes[i]}
-			}
-			if err := writeBundleReferrer(s.digest, bundleBytes, ctypes.CosignSignPredicateType, subjectDesc, ropt); err != nil {
-				return fmt.Errorf("writing sign bundle for %q: %w", s.digest.String(), err)
+			if err := writeBundleReferrer(s.Digest, bundleBytes, ctypes.CosignSignPredicateType, &s.Descriptor, ropt); err != nil {
+				return fmt.Errorf("writing sign bundle for %q: %w", s.Digest.String(), err)
 			}
 			return nil
 		})
@@ -431,17 +429,18 @@ func signBundleStatement(ctx context.Context, conflict string, annotations map[s
 }
 
 // describeSignSubjects names the subjects of a sign operation for an error.
-func describeSignSubjects(subjects []signSubject) string {
+func describeSignSubjects(subjects []BundleSubject) string {
 	if len(subjects) == 1 {
-		return fmt.Sprintf("%q", subjects[0].digest.String())
+		return fmt.Sprintf("%q", subjects[0].Digest.String())
 	}
-	return fmt.Sprintf("%q and %d more", subjects[0].digest.String(), len(subjects)-1)
+	return fmt.Sprintf("%q and %d more", subjects[0].Digest.String(), len(subjects)-1)
 }
 
 // AttestBundle creates attestations using the cosign v3 bundle format
 // and writes them as OCI referrers. See SignBundle for conflict semantics.
 // Statements may carry a verbatim subject descriptor (Statement.SubjectDescriptor)
-// for subjects that are absent from the target repository.
+// for subjects that are absent from the target repository; it must be a full
+// OCI descriptor with the subject's media type and size.
 //
 // Statements for different subjects that share a byte-identical Payload are one
 // multi-subject statement (see NewMultiSubjectStatements): it is signed once
@@ -467,6 +466,17 @@ func AttestBundle(ctx context.Context, conflict string, statements []*types.Stat
 func attestBundle(ctx context.Context, conflict string, statements []*types.Statement, signer contentSigner, ropt []remote.Option) error {
 	if len(statements) == 0 {
 		return nil
+	}
+
+	// A bad descriptor fails here, before anything is signed, rather than in
+	// writeBundleReferrer after its signature is in the transparency log.
+	for _, stmt := range statements {
+		if stmt.SubjectDescriptor == nil {
+			continue
+		}
+		if err := validateSubjectDescriptor(stmt.Digest, stmt.SubjectDescriptor); err != nil {
+			return err
+		}
 	}
 
 	ociOpts := []ociremote.Option{ociremote.WithRemoteOptions(ropt...)}

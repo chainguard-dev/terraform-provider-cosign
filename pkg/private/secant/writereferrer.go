@@ -42,7 +42,7 @@ func (r referrerManifest) MediaType() (types.MediaType, error) {
 // identically, with one deliberate difference: a non-nil subject is used verbatim
 // as the referrer's subject descriptor, with no HEAD against the registry, so the
 // subject manifest need not exist in d's repository (though the descriptor's
-// digest must match d's). This supports the
+// digest must match d's, and it must carry the media type and size). This supports the
 // COSIGN_REPOSITORY-style pattern where attestations live in a repository separate
 // from (and without) the subject image. A nil subject is resolved via HEAD exactly
 // like cosign's WriteReferrer, and any failure (including 404) is an error.
@@ -53,6 +53,12 @@ func writeBundleReferrer(d name.Digest, bundleBytes []byte, predicateType string
 	bundleMediaType, err := sgbundle.MediaTypeString("0.3")
 	if err != nil {
 		return fmt.Errorf("generating bundle media type string: %w", err)
+	}
+
+	// Resolved first so that a rejected subject uploads nothing.
+	subject, err = subjectDescriptor(d, subject, ropt)
+	if err != nil {
+		return err
 	}
 
 	// Empty config layer, matching cosign's writeEmptyConfigLayer. Note the config
@@ -75,11 +81,6 @@ func writeBundleReferrer(d name.Digest, bundleBytes []byte, predicateType string
 	}
 	if err := remote.WriteLayer(d.Repository, bundleLayer, ropt...); err != nil {
 		return fmt.Errorf("uploading bundle layer: %w", err)
-	}
-
-	subject, err = subjectDescriptor(d, subject, ropt)
-	if err != nil {
-		return err
 	}
 
 	manifest := newReferrerManifest(configDesc, bundleDesc, subject, bundleMediaType, predicateType)
@@ -144,20 +145,13 @@ func layerDescriptor(layer v1.Layer) (v1.Descriptor, error) {
 }
 
 // subjectDescriptor returns the OCI descriptor for d's subject. A non-nil subject
-// is returned verbatim with no network call; the caller vouches for it, and a
-// synthetic descriptor (digest-only, "size":0 — v1.Descriptor.Size has no
-// omitempty) is fine because the read and verify paths never consult the subject's
-// media type/size (the OCI Referrers listing keys on the subject digest, and
-// sigstore-go verifies the subject digest, not the referrer's subject descriptor).
-// A nil subject is resolved via HEAD, where any failure — including 404 — is an
-// error, matching cosign's WriteReferrer.
+// is validated (see validateSubjectDescriptor) and returned verbatim with no
+// network call. A nil subject is resolved via HEAD, where any failure —
+// including 404 — is an error, matching cosign's WriteReferrer.
 func subjectDescriptor(d name.Digest, subject *v1.Descriptor, ropt []remote.Option) (*v1.Descriptor, error) {
 	if subject != nil {
-		// A descriptor for a different digest would be indexed by the registry
-		// under that digest, leaving the referrer undiscoverable via d and
-		// invisible to conflict resolution.
-		if subject.Digest.String() != d.DigestStr() {
-			return nil, fmt.Errorf("subject descriptor digest %q does not match %q", subject.Digest.String(), d.String())
+		if err := validateSubjectDescriptor(d, subject); err != nil {
+			return nil, err
 		}
 		return subject, nil
 	}
@@ -171,4 +165,24 @@ func subjectDescriptor(d name.Digest, subject *v1.Descriptor, ropt []remote.Opti
 		Digest:    desc.Digest,
 		Size:      desc.Size,
 	}, nil
+}
+
+// validateSubjectDescriptor rejects a caller-supplied subject descriptor that
+// would produce an invalid or undiscoverable referrer. The OCI image spec
+// requires a descriptor's mediaType and size, and tools that copy referrers
+// with their subjects, such as oras copy --recursive, fail on a digest-only
+// descriptor. A descriptor for a different digest would be indexed by the
+// registry under that digest, leaving the referrer undiscoverable via d and
+// invisible to conflict resolution.
+func validateSubjectDescriptor(d name.Digest, subject *v1.Descriptor) error {
+	if subject.Digest.String() != d.DigestStr() {
+		return fmt.Errorf("subject descriptor digest %q does not match %q", subject.Digest.String(), d.String())
+	}
+	if subject.MediaType == "" {
+		return fmt.Errorf("subject descriptor for %q has no media type", d.String())
+	}
+	if subject.Size <= 0 {
+		return fmt.Errorf("subject descriptor for %q has size %d, want the manifest's size", d.String(), subject.Size)
+	}
+	return nil
 }
