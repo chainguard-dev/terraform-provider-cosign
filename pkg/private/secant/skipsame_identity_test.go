@@ -134,7 +134,7 @@ func TestSkipSameReplacesBundleWithoutCertificate(t *testing.T) {
 	d := pushImage(t, repo, img)
 
 	payload := []byte(`{"_type":"https://in-toto.io/Statement/v1"}`)
-	if err := writeBundleReferrer(d, bundleWithDSSEPayloadAs(t, payload, ""), testPredicateType, nil, nil); err != nil {
+	if err := writeBundleReferrer(d, bundleWithDSSEPayloadAs(t, payload, ""), testPredicateType, nil, false, nil); err != nil {
 		t.Fatal(err)
 	}
 

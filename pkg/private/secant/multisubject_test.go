@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	ggcrtypes "github.com/google/go-containerregistry/pkg/v1/types"
@@ -938,6 +939,95 @@ func TestBundleSigningRejectsIncompleteSubjectDescriptor(t *testing.T) {
 			signer := &fakeContentSigner{t: t}
 			if err := attestBundle(ctx, SkipSame, statements, signer, nil); err == nil {
 				t.Fatal("attestBundle() succeeded")
+			}
+			if signer.calls != 0 {
+				t.Errorf("got %d sign operations, want 0", signer.calls)
+			}
+			for _, d := range digests {
+				if got := len(bundlePayloads(t, d, testPredicateType)); got != 0 {
+					t.Errorf("got %d attestation referrers for %s, want 0", got, d)
+				}
+			}
+		})
+	}
+}
+
+// syntheticStatements returns a multi-subject statement over digests whose
+// subjects are synthetic: present in no registry and described with size 0, as
+// the go-driftlessaf statusmanager does.
+func syntheticStatements(t *testing.T, digests []name.Digest) []*types.Statement {
+	t.Helper()
+	statements, err := NewMultiSubjectStatements(digests, strings.NewReader(`{"status":"ok"}`), testPredicateType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range statements {
+		desc := testDescriptor(t, stmt.Digest)
+		desc.Size = 0
+		stmt.SubjectDescriptor = &desc
+		stmt.Synthetic = true
+	}
+	return statements
+}
+
+// TestAttestBundleSyntheticSubject pins that a statement marked Synthetic is
+// attested with its size-0 subject descriptor written verbatim.
+func TestAttestBundleSyntheticSubject(t *testing.T) {
+	ctx := context.Background()
+	repo := newTestRepo(t, true)
+	digests := testDigests(t, repo, "9", 2)
+	statements := syntheticStatements(t, digests)
+
+	signer := &fakeContentSigner{t: t}
+	if err := attestBundle(ctx, SkipSame, statements, signer, nil); err != nil {
+		t.Fatalf("attestBundle() = %v", err)
+	}
+	if signer.calls != 1 {
+		t.Errorf("got %d sign operations, want 1", signer.calls)
+	}
+	for _, stmt := range statements {
+		raws := referrerManifests(t, stmt.Digest)
+		if len(raws) != 1 {
+			t.Fatalf("got %d referrers for %s, want 1", len(raws), stmt.Digest)
+		}
+		var got referrerManifest
+		if err := json.Unmarshal(raws[0], &got); err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(stmt.SubjectDescriptor, got.Subject); diff != "" {
+			t.Errorf("referrer subject for %s mismatch (-want +got):\n%s", stmt.Digest, diff)
+		}
+	}
+}
+
+// TestAttestBundleRejectsInvalidSyntheticSubject pins that Synthetic relaxes
+// only the size check: a synthetic statement without a media type or without a
+// descriptor at all fails before anything is signed.
+func TestAttestBundleRejectsInvalidSyntheticSubject(t *testing.T) {
+	ctx := context.Background()
+	repo := newTestRepo(t, true)
+	digests := testDigests(t, repo, "a", 2)
+
+	for _, tt := range []struct {
+		name   string
+		mutate func(*types.Statement)
+		want   string
+	}{{
+		name:   "no media type",
+		mutate: func(stmt *types.Statement) { stmt.SubjectDescriptor.MediaType = "" },
+		want:   "no media type",
+	}, {
+		name:   "no descriptor",
+		mutate: func(stmt *types.Statement) { stmt.SubjectDescriptor = nil },
+		want:   "has no subject descriptor",
+	}} {
+		t.Run(tt.name, func(t *testing.T) {
+			statements := syntheticStatements(t, digests)
+			tt.mutate(statements[1])
+			signer := &fakeContentSigner{t: t}
+			err := attestBundle(ctx, SkipSame, statements, signer, nil)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("attestBundle() = %v, want an error containing %q", err, tt.want)
 			}
 			if signer.calls != 0 {
 				t.Errorf("got %d sign operations, want 0", signer.calls)
