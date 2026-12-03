@@ -111,7 +111,7 @@ func TestWriteBundleReferrerParity(t *testing.T) {
 	if err := ociremote.WriteAttestationNewBundleFormat(cosignD, testBundleBytes, testPredicateType); err != nil {
 		t.Fatalf("cosign WriteAttestationNewBundleFormat: %v", err)
 	}
-	if err := writeBundleReferrer(forkD, testBundleBytes, testPredicateType, nil, nil); err != nil {
+	if err := writeBundleReferrer(forkD, testBundleBytes, testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writeBundleReferrer: %v", err)
 	}
 
@@ -147,7 +147,7 @@ func TestWriteBundleReferrerVerbatimSubject(t *testing.T) {
 		Size:      1234,
 	}
 
-	if err := writeBundleReferrer(d, testBundleBytes, testPredicateType, subject, nil); err != nil {
+	if err := writeBundleReferrer(d, testBundleBytes, testPredicateType, subject, false, nil); err != nil {
 		t.Fatalf("writeBundleReferrer: %v", err)
 	}
 
@@ -285,7 +285,8 @@ func TestNewReferrerManifest(t *testing.T) {
 // descriptor is rejected, and nothing is written for it, when it names another
 // digest (the registry would index the referrer under that digest, making it
 // undiscoverable via the digest being attested) or lacks the media type or size
-// the OCI spec requires (oras copy --recursive fails on such a subject).
+// the OCI spec requires (oras copy --recursive fails on such a subject). A
+// synthetic subject may have size 0 but must still match and have a media type.
 func TestWriteBundleReferrerRejectsInvalidSubject(t *testing.T) {
 	d0 := "sha256:" + strings.Repeat("ab", 32)
 	h, err := v1.NewHash(d0)
@@ -297,9 +298,10 @@ func TestWriteBundleReferrerRejectsInvalidSubject(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tt := range []struct {
-		name    string
-		subject v1.Descriptor
-		want    string
+		name      string
+		subject   v1.Descriptor
+		synthetic bool
+		want      string
 	}{{
 		name:    "digest mismatch",
 		subject: v1.Descriptor{MediaType: types.OCIManifestSchema1, Digest: other, Size: 1234},
@@ -316,11 +318,26 @@ func TestWriteBundleReferrerRejectsInvalidSubject(t *testing.T) {
 		name:    "zero size",
 		subject: v1.Descriptor{MediaType: types.OCIManifestSchema1, Digest: h},
 		want:    "has size 0",
+	}, {
+		name:      "synthetic without media type",
+		subject:   v1.Descriptor{Digest: h},
+		synthetic: true,
+		want:      "no media type",
+	}, {
+		name:      "synthetic digest mismatch",
+		subject:   v1.Descriptor{MediaType: types.OCIManifestSchema1, Digest: other},
+		synthetic: true,
+		want:      "does not match",
+	}, {
+		name:      "synthetic negative size",
+		subject:   v1.Descriptor{MediaType: types.OCIManifestSchema1, Digest: h, Size: -1},
+		synthetic: true,
+		want:      "has size -1",
 	}} {
 		t.Run(tt.name, func(t *testing.T) {
 			repo := setupTestRepo(t)
 			d := repo.Digest(d0)
-			err := writeBundleReferrer(d, testBundleBytes, testPredicateType, &tt.subject, nil)
+			err := writeBundleReferrer(d, testBundleBytes, testPredicateType, &tt.subject, tt.synthetic, nil)
 			if err == nil {
 				t.Fatal("writeBundleReferrer() succeeded")
 			}
@@ -334,6 +351,34 @@ func TestWriteBundleReferrerRejectsInvalidSubject(t *testing.T) {
 	}
 }
 
+// TestWriteBundleReferrerSyntheticSubject verifies that a synthetic subject,
+// which exists in no registry and so has no size, is written verbatim with
+// size 0.
+func TestWriteBundleReferrerSyntheticSubject(t *testing.T) {
+	repo := setupTestRepo(t)
+	d := repo.Digest("sha256:" + strings.Repeat("ab", 32))
+	h, err := v1.NewHash(d.DigestStr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := &v1.Descriptor{MediaType: types.OCIManifestSchema1, Digest: h}
+
+	if err := writeBundleReferrer(d, testBundleBytes, testPredicateType, subject, true, nil); err != nil {
+		t.Fatalf("writeBundleReferrer() = %v", err)
+	}
+	raws := referrerManifests(t, d)
+	if len(raws) != 1 {
+		t.Fatalf("got %d referrers, want 1", len(raws))
+	}
+	var got referrerManifest
+	if err := json.Unmarshal(raws[0], &got); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(subject, got.Subject); diff != "" {
+		t.Errorf("referrer subject mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // TestWriteBundleReferrerNilSubjectMissing verifies the strict behavior restored
 // from cosign: with no caller-supplied descriptor, a missing subject manifest is
 // an error rather than a silently degraded referrer.
@@ -341,7 +386,7 @@ func TestWriteBundleReferrerNilSubjectMissing(t *testing.T) {
 	repo := setupTestRepo(t)
 	d := repo.Digest("sha256:" + strings.Repeat("cd", 32))
 
-	if err := writeBundleReferrer(d, testBundleBytes, testPredicateType, nil, nil); err == nil {
+	if err := writeBundleReferrer(d, testBundleBytes, testPredicateType, nil, false, nil); err == nil {
 		t.Fatal("expected error for missing subject with nil descriptor, got nil")
 	}
 }

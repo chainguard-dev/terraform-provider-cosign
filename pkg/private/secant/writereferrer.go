@@ -46,17 +46,19 @@ func (r referrerManifest) MediaType() (types.MediaType, error) {
 // COSIGN_REPOSITORY-style pattern where attestations live in a repository separate
 // from (and without) the subject image. A nil subject is resolved via HEAD exactly
 // like cosign's WriteReferrer, and any failure (including 404) is an error.
+// synthetic relaxes validation of a non-nil subject to allow size 0 (see
+// types.Statement.Synthetic).
 //
 // Everything is written to d.Repository, which the caller has already pointed at the
 // desired (possibly override) repository.
-func writeBundleReferrer(d name.Digest, bundleBytes []byte, predicateType string, subject *v1.Descriptor, ropt []remote.Option) error {
+func writeBundleReferrer(d name.Digest, bundleBytes []byte, predicateType string, subject *v1.Descriptor, synthetic bool, ropt []remote.Option) error {
 	bundleMediaType, err := sgbundle.MediaTypeString("0.3")
 	if err != nil {
 		return fmt.Errorf("generating bundle media type string: %w", err)
 	}
 
 	// Resolved first so that a rejected subject uploads nothing.
-	subject, err = subjectDescriptor(d, subject, ropt)
+	subject, err = subjectDescriptor(d, subject, synthetic, ropt)
 	if err != nil {
 		return err
 	}
@@ -148,9 +150,9 @@ func layerDescriptor(layer v1.Layer) (v1.Descriptor, error) {
 // is validated (see validateSubjectDescriptor) and returned verbatim with no
 // network call. A nil subject is resolved via HEAD, where any failure —
 // including 404 — is an error, matching cosign's WriteReferrer.
-func subjectDescriptor(d name.Digest, subject *v1.Descriptor, ropt []remote.Option) (*v1.Descriptor, error) {
+func subjectDescriptor(d name.Digest, subject *v1.Descriptor, synthetic bool, ropt []remote.Option) (*v1.Descriptor, error) {
 	if subject != nil {
-		if err := validateSubjectDescriptor(d, subject); err != nil {
+		if err := validateSubjectDescriptor(d, subject, synthetic); err != nil {
 			return nil, err
 		}
 		return subject, nil
@@ -173,13 +175,17 @@ func subjectDescriptor(d name.Digest, subject *v1.Descriptor, ropt []remote.Opti
 // with their subjects, such as oras copy --recursive, fail on a digest-only
 // descriptor. A descriptor for a different digest would be indexed by the
 // registry under that digest, leaving the referrer undiscoverable via d and
-// invisible to conflict resolution.
-func validateSubjectDescriptor(d name.Digest, subject *v1.Descriptor) error {
+// invisible to conflict resolution. A synthetic subject exists in no registry,
+// so it may have size 0 (see types.Statement.Synthetic).
+func validateSubjectDescriptor(d name.Digest, subject *v1.Descriptor, synthetic bool) error {
 	if subject.Digest.String() != d.DigestStr() {
 		return fmt.Errorf("subject descriptor digest %q does not match %q", subject.Digest.String(), d.String())
 	}
 	if subject.MediaType == "" {
 		return fmt.Errorf("subject descriptor for %q has no media type", d.String())
+	}
+	if synthetic && subject.Size == 0 {
+		return nil
 	}
 	if subject.Size <= 0 {
 		return fmt.Errorf("subject descriptor for %q has size %d, want the manifest's size", d.String(), subject.Size)

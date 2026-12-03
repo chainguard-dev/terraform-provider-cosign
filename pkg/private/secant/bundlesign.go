@@ -359,7 +359,7 @@ func signBundleStatement(ctx context.Context, conflict string, annotations map[s
 		// Checked here as well as in writeBundleReferrer so that a bad
 		// descriptor fails before a signature and its transparency-log entry
 		// are spent.
-		if err := validateSubjectDescriptor(s.Digest, &s.Descriptor); err != nil {
+		if err := validateSubjectDescriptor(s.Digest, &s.Descriptor, false); err != nil {
 			return err
 		}
 		descriptors[i] = &intotov1.ResourceDescriptor{
@@ -419,7 +419,7 @@ func signBundleStatement(ctx context.Context, conflict string, annotations map[s
 			continue
 		}
 		writes.Go(func() error {
-			if err := writeBundleReferrer(s.Digest, bundleBytes, ctypes.CosignSignPredicateType, &s.Descriptor, ropt); err != nil {
+			if err := writeBundleReferrer(s.Digest, bundleBytes, ctypes.CosignSignPredicateType, &s.Descriptor, false, ropt); err != nil {
 				return fmt.Errorf("writing sign bundle for %q: %w", s.Digest.String(), err)
 			}
 			return nil
@@ -440,7 +440,9 @@ func describeSignSubjects(subjects []BundleSubject) string {
 // and writes them as OCI referrers. See SignBundle for conflict semantics.
 // Statements may carry a verbatim subject descriptor (Statement.SubjectDescriptor)
 // for subjects that are absent from the target repository; it must be a full
-// OCI descriptor with the subject's media type and size.
+// OCI descriptor with the subject's media type and size, unless the statement
+// is marked Synthetic, which allows size 0 for a subject that exists in no
+// registry.
 //
 // Statements for different subjects that share a byte-identical Payload are one
 // multi-subject statement (see NewMultiSubjectStatements): it is signed once
@@ -472,9 +474,12 @@ func attestBundle(ctx context.Context, conflict string, statements []*types.Stat
 	// writeBundleReferrer after its signature is in the transparency log.
 	for _, stmt := range statements {
 		if stmt.SubjectDescriptor == nil {
+			if stmt.Synthetic {
+				return fmt.Errorf("synthetic statement for %q has no subject descriptor", stmt.Digest.String())
+			}
 			continue
 		}
-		if err := validateSubjectDescriptor(stmt.Digest, stmt.SubjectDescriptor); err != nil {
+		if err := validateSubjectDescriptor(stmt.Digest, stmt.SubjectDescriptor, stmt.Synthetic); err != nil {
 			return err
 		}
 	}
@@ -696,7 +701,7 @@ func attestBundleSubject(ctx context.Context, conflict string, statements []*typ
 		if !write[i] {
 			continue
 		}
-		if err := writeBundleReferrer(stmt.Digest, bundles[i], predicateTypes[i], stmt.SubjectDescriptor, ropt); err != nil {
+		if err := writeBundleReferrer(stmt.Digest, bundles[i], predicateTypes[i], stmt.SubjectDescriptor, stmt.Synthetic, ropt); err != nil {
 			return fmt.Errorf("writing attestation bundle for %q: %w", stmt.Digest.String(), err)
 		}
 	}

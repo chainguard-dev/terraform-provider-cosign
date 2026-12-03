@@ -69,10 +69,10 @@ func TestMatchingBundleReferrers_ManifestSourced(t *testing.T) {
 
 	// Two successive status writes for the same predicate type. Distinct
 	// payloads give them distinct digests, mirroring two real referrers.
-	if err := writeBundleReferrer(subject, []byte(`{"bundle":"one"}`), testPredicateType, nil, nil); err != nil {
+	if err := writeBundleReferrer(subject, []byte(`{"bundle":"one"}`), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writing first referrer: %v", err)
 	}
-	if err := writeBundleReferrer(subject, []byte(`{"bundle":"two"}`), testPredicateType, nil, nil); err != nil {
+	if err := writeBundleReferrer(subject, []byte(`{"bundle":"two"}`), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writing second referrer: %v", err)
 	}
 
@@ -128,13 +128,13 @@ func TestResolveBundleConflict_SkipSame(t *testing.T) {
 	subject := pushImage(t, repo, img)
 
 	payload := []byte(`{"_type":"https://in-toto.io/Statement/v1"}`)
-	if err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, payload), testPredicateType, nil, nil); err != nil {
+	if err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, payload), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writing referrer: %v", err)
 	}
 	// A superseded prior from an earlier write with a different payload,
 	// mirroring the bundle-per-epoch accumulation a retention policy that
 	// cannot see referrer manifests never reaps.
-	if err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, []byte(`{"_type":"stale"}`)), testPredicateType, nil, nil); err != nil {
+	if err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, []byte(`{"_type":"stale"}`)), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writing superseded referrer: %v", err)
 	}
 
@@ -226,7 +226,7 @@ func TestReplaceNoDangling(t *testing.T) {
 			if _, err := resolveBundleConflict(subject, testPredicateType, bundleN(1), Replace, nil, nil, ociOpts); err != nil {
 				t.Fatalf("first resolveBundleConflict: %v", err)
 			}
-			if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, nil); err != nil {
+			if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, false, nil); err != nil {
 				t.Fatalf("first writeBundleReferrer: %v", err)
 			}
 
@@ -237,7 +237,7 @@ func TestReplaceNoDangling(t *testing.T) {
 			if _, err := resolveBundleConflict(subject, testPredicateType, bundleN(2), Replace, nil, nil, ociOpts); err != nil {
 				t.Fatalf("second resolveBundleConflict: %v", err)
 			}
-			if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, nil); err != nil {
+			if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil); err != nil {
 				t.Fatalf("second writeBundleReferrer: %v", err)
 			}
 
@@ -275,7 +275,7 @@ func TestPruneFallbackReferrersClearsDangling(t *testing.T) {
 	subject := pushImage(t, repo, img)
 
 	// Write a first referrer.
-	if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, nil); err != nil {
+	if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("first writeBundleReferrer: %v", err)
 	}
 
@@ -307,7 +307,7 @@ func TestPruneFallbackReferrersClearsDangling(t *testing.T) {
 	}
 
 	// A subsequent write must succeed and leave exactly one referrer.
-	if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, nil); err != nil {
+	if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("second writeBundleReferrer (dangling fallback entry): %v", err)
 	}
 	if got := referrerManifests(t, subject); len(got) != 1 {
@@ -339,7 +339,7 @@ func TestBundleReferrerMatches(t *testing.T) {
 
 	// One real referrer manifest carrying testPredicateType, so the slow path has
 	// an authoritative manifest to consult.
-	if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, nil); err != nil {
+	if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writeBundleReferrer: %v", err)
 	}
 	idx, err := remote.Referrers(subject)
@@ -487,7 +487,7 @@ func TestResolveBundleConflict_StaleReferrersIndex(t *testing.T) {
 		}
 		subject := pushImage(t, repo, img)
 
-		if err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, payload), testPredicateType, nil, nil); err != nil {
+		if err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, payload), testPredicateType, nil, false, nil); err != nil {
 			t.Fatalf("writing referrer: %v", err)
 		}
 
@@ -535,7 +535,7 @@ func TestResolveBundleConflict_StaleReferrersIndex(t *testing.T) {
 
 		// The ghost must also have been pruned from the index so the
 		// subsequent write commits a consistent one.
-		if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, nil); err != nil {
+		if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil); err != nil {
 			t.Fatalf("writeBundleReferrer after stale REPLACE: %v", err)
 		}
 		if got := referrerManifests(t, subject); len(got) != 1 {
