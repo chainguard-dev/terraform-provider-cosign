@@ -184,12 +184,15 @@ func (bs *BundleSigner) SignContent(ctx context.Context, content sign.Content) (
 		if err == nil {
 			return bundle, nil
 		}
-		if lastErr != nil && ctx.Err() != nil {
-			// The deadline ran out during a retry, so the last
-			// transient error says more than the context error.
-			return nil, lastErr
+		if ctx.Err() != nil {
+			// If the deadline ran out during a retry, the last transient
+			// error says more than the context error.
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
 		}
-		if !isTransientSignError(err) || ctx.Err() != nil {
+		if !isTransientSignError(err) {
 			return nil, err
 		}
 		lastErr = err
