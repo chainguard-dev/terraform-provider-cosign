@@ -134,7 +134,16 @@ func TestSignContentRetriesDroppedConnections(t *testing.T) {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !dropped {
 				dropped = true
-				conn, _, _ := w.(http.Hijacker).Hijack()
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("response writer cannot be hijacked")
+					return
+				}
+				conn, _, err := hj.Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
 				_ = conn.Close()
 				return
 			}
