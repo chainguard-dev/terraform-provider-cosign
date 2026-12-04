@@ -9,11 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/fulcio"
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
@@ -34,6 +39,7 @@ import (
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
+	"github.com/sigstore/sigstore/pkg/httpretry"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -152,16 +158,56 @@ func (bs *BundleSigner) LegacySigner() (*fulcio.SignerVerifier, error) {
 // SignContent creates a protobuf bundle by signing the given content with a
 // certificate for the identity of the OIDC provider's current token. The
 // certificate provider caches certificates, so steady-state signs skip Fulcio.
+//
+// A sign that fails with a transient error (see isTransientSignError) is
+// retried with jittered exponential backoff until ctx is done. sigstore-go
+// does not retry Rekor v2 uploads, and a retried upload of the same entry
+// can get a 409 Conflict that it doesn't handle, so each attempt signs
+// again and uploads a fresh entry.
 func (bs *BundleSigner) SignContent(ctx context.Context, content sign.Content) ([]byte, error) {
-	// Every SignContent ends in one transparency-log upload, and the
-	// Rekor v2 write client does not retry a 429 — gate it through the
-	// same limiter as the legacy paths.
-	if RekorRateLimiter != nil {
-		if err := RekorRateLimiter.Wait(ctx); err != nil {
-			return nil, fmt.Errorf("waiting for rekor rate limiter: %w", err)
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		// Every attempt ends in one transparency-log upload, and the
+		// Rekor v2 write client does not retry a 429 — gate it through
+		// the same limiter as the legacy paths.
+		if RekorRateLimiter != nil {
+			if err := RekorRateLimiter.Wait(ctx); err != nil {
+				if lastErr != nil {
+					// The deadline ran out (or would) before a retry
+					// got its turn, so report why the last attempt failed.
+					return nil, lastErr
+				}
+				return nil, fmt.Errorf("waiting for rekor rate limiter: %w", err)
+			}
+		}
+		bundle, err := bs.signContentOnce(ctx, content)
+		if err == nil {
+			return bundle, nil
+		}
+		if lastErr != nil && ctx.Err() != nil {
+			// The deadline ran out during a retry, so the last
+			// transient error says more than the context error.
+			return nil, lastErr
+		}
+		if !isTransientSignError(err) || ctx.Err() != nil {
+			return nil, err
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return nil, lastErr
+		case <-time.After(httpretry.DefaultBackoff(signRetryWaitMin, signRetryWaitMax, attempt, nil)):
 		}
 	}
+}
 
+// Exposed as vars so tests can shrink the delay.
+var (
+	signRetryWaitMin = time.Second
+	signRetryWaitMax = 30 * time.Second
+)
+
+func (bs *BundleSigner) signContentOnce(ctx context.Context, content sign.Content) ([]byte, error) {
 	// The provider may return tokens for different identities depending on
 	// ctx, so the token is fetched per call. Providers cache their tokens,
 	// so this is cheap.
@@ -195,6 +241,25 @@ func (bs *BundleSigner) signerIdentity(ctx context.Context) (certIdentity, error
 		return certIdentity{}, fmt.Errorf("getting signing certificate: %w", err)
 	}
 	return certIdentityFromDER(der)
+}
+
+// signStatusError matches the errors that sigstore-go's Fulcio and timestamp
+// authority clients and the Rekor v2 write client return for an unexpected
+// HTTP status. They carry the status only in their message.
+var signStatusError = regexp.MustCompile(`(?:Fulcio returned|timestamp authority returned|unexpected response:) (\d{3})\b`)
+
+// isTransientSignError reports whether err from signing is worth signing
+// again for: HTTP 429 or 5xx other than 501 (the statuses sigstore-go's own
+// retries cover), a timeout or a dropped connection.
+func isTransientSignError(err error) bool {
+	if m := signStatusError.FindStringSubmatch(err.Error()); m != nil {
+		code, _ := strconv.Atoi(m[1])
+		return code == http.StatusTooManyRequests || (code >= 500 && code != http.StatusNotImplemented)
+	}
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // contentSigner is the part of BundleSigner that the bundle signing paths
