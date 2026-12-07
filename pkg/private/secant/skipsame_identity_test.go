@@ -134,19 +134,19 @@ func TestSkipSameReplacesBundleWithoutCertificate(t *testing.T) {
 	d := pushImage(t, repo, img)
 
 	payload := []byte(`{"_type":"https://in-toto.io/Statement/v1"}`)
-	if err := writeBundleReferrer(d, bundleWithDSSEPayloadAs(t, payload, ""), testPredicateType, nil, false, nil); err != nil {
+	if _, err := writeBundleReferrer(d, bundleWithDSSEPayloadAs(t, payload, ""), testPredicateType, nil, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	shouldWrite, err := resolveBundleConflict(d, testPredicateType, payload, SkipSame, testIdentity(t, defaultTestSigner), nil, nil)
+	shouldWrite, superseded, err := resolveBundleConflict(d, testPredicateType, payload, SkipSame, testIdentity(t, defaultTestSigner), nil, nil)
 	if err != nil {
 		t.Fatalf("resolveBundleConflict: %v", err)
 	}
 	if !shouldWrite {
 		t.Error("SKIPSAME kept a bundle without a certificate")
 	}
-	if got := len(bundlePayloads(t, d, testPredicateType)); got != 0 {
-		t.Errorf("got %d referrers after resolve, want 0", got)
+	if len(superseded) != 1 {
+		t.Errorf("got %d superseded referrers, want 1", len(superseded))
 	}
 }
 

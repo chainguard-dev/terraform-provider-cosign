@@ -50,17 +50,18 @@ func (r referrerManifest) MediaType() (types.MediaType, error) {
 // types.Statement.Synthetic).
 //
 // Everything is written to d.Repository, which the caller has already pointed at the
-// desired (possibly override) repository.
-func writeBundleReferrer(d name.Digest, bundleBytes []byte, predicateType string, subject *v1.Descriptor, synthetic bool, ropt []remote.Option) error {
+// desired (possibly override) repository. It returns the digest of the referrer
+// manifest it wrote.
+func writeBundleReferrer(d name.Digest, bundleBytes []byte, predicateType string, subject *v1.Descriptor, synthetic bool, ropt []remote.Option) (v1.Hash, error) {
 	bundleMediaType, err := sgbundle.MediaTypeString("0.3")
 	if err != nil {
-		return fmt.Errorf("generating bundle media type string: %w", err)
+		return v1.Hash{}, fmt.Errorf("generating bundle media type string: %w", err)
 	}
 
 	// Resolved first so that a rejected subject uploads nothing.
 	subject, err = subjectDescriptor(d, subject, synthetic, ropt)
 	if err != nil {
-		return err
+		return v1.Hash{}, err
 	}
 
 	// Empty config layer, matching cosign's writeEmptyConfigLayer. Note the config
@@ -69,36 +70,36 @@ func writeBundleReferrer(d name.Digest, bundleBytes []byte, predicateType string
 	configLayer := static.NewLayer([]byte("{}"), "application/vnd.oci.image.config.v1+json")
 	configDesc, err := layerDescriptor(configLayer)
 	if err != nil {
-		return fmt.Errorf("describing config layer: %w", err)
+		return v1.Hash{}, fmt.Errorf("describing config layer: %w", err)
 	}
 	if err := remote.WriteLayer(d.Repository, configLayer, ropt...); err != nil {
-		return fmt.Errorf("uploading config layer: %w", err)
+		return v1.Hash{}, fmt.Errorf("uploading config layer: %w", err)
 	}
 
 	// The bundle itself is the sole layer.
 	bundleLayer := static.NewLayer(bundleBytes, types.MediaType(bundleMediaType))
 	bundleDesc, err := layerDescriptor(bundleLayer)
 	if err != nil {
-		return fmt.Errorf("describing bundle layer: %w", err)
+		return v1.Hash{}, fmt.Errorf("describing bundle layer: %w", err)
 	}
 	if err := remote.WriteLayer(d.Repository, bundleLayer, ropt...); err != nil {
-		return fmt.Errorf("uploading bundle layer: %w", err)
+		return v1.Hash{}, fmt.Errorf("uploading bundle layer: %w", err)
 	}
 
 	manifest := newReferrerManifest(configDesc, bundleDesc, subject, bundleMediaType, predicateType)
 
 	manifestBytes, err := manifest.RawManifest()
 	if err != nil {
-		return fmt.Errorf("marshaling referrer manifest: %w", err)
+		return v1.Hash{}, fmt.Errorf("marshaling referrer manifest: %w", err)
 	}
 	manifestDigest, _, err := v1.SHA256(bytes.NewReader(manifestBytes))
 	if err != nil {
-		return fmt.Errorf("digesting referrer manifest: %w", err)
+		return v1.Hash{}, fmt.Errorf("digesting referrer manifest: %w", err)
 	}
 	if err := remote.Put(d.Digest(manifestDigest.String()), manifest, ropt...); err != nil {
-		return fmt.Errorf("uploading referrer manifest for %q: %w", d.String(), err)
+		return v1.Hash{}, fmt.Errorf("uploading referrer manifest for %q: %w", d.String(), err)
 	}
-	return nil
+	return manifestDigest, nil
 }
 
 // newReferrerManifest assembles the OCI 1.1 referrer manifest for a bundle
