@@ -229,7 +229,7 @@ func TestSignBundleWalksIndexChildren(t *testing.T) {
 func signBundleSubjects(t *testing.T, d name.Digest) []*v1.Descriptor {
 	t.Helper()
 
-	matching, err := matchingBundleReferrers(d, ctypes.CosignSignPredicateType, nil, nil)
+	matching, err := matchingBundleReferrers(d, ctypes.CosignSignPredicateType, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func signBundleSubjects(t *testing.T, d name.Digest) []*v1.Descriptor {
 func signBundleStatements(t *testing.T, d name.Digest) [][]byte {
 	t.Helper()
 
-	matching, err := matchingBundleReferrers(d, ctypes.CosignSignPredicateType, nil, nil)
+	matching, err := matchingBundleReferrers(d, ctypes.CosignSignPredicateType, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

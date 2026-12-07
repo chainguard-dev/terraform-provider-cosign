@@ -67,7 +67,7 @@ func digestStrings(digests []name.Digest) []string {
 // carries predicateType.
 func bundlePayloads(t *testing.T, d name.Digest, predicateType string) [][]byte {
 	t.Helper()
-	matching, err := matchingBundleReferrers(d, predicateType, nil, nil)
+	matching, err := matchingBundleReferrers(d, predicateType, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

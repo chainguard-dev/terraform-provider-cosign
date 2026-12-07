@@ -437,10 +437,10 @@ func TestAttestBundleRetryAfterConflictError(t *testing.T) {
 	// Seed an outdated SPDX bundle, which SKIPSAME will delete, and a
 	// CycloneDX referrer whose layer is not a bundle at all, which SKIPSAME
 	// will fail to read.
-	if err := writeBundleReferrer(digest, bundleWithDSSEPayload(t, []byte(`{"outdated":true}`)), "https://spdx.dev/Document", subject, false, nil); err != nil {
+	if _, err := writeBundleReferrer(digest, bundleWithDSSEPayload(t, []byte(`{"outdated":true}`)), "https://spdx.dev/Document", subject, false, nil); err != nil {
 		t.Fatalf("seeding outdated spdx referrer: %v", err)
 	}
-	if err := writeBundleReferrer(digest, []byte("not a bundle"), "https://cyclonedx.org/bom", subject, false, nil); err != nil {
+	if _, err := writeBundleReferrer(digest, []byte("not a bundle"), "https://cyclonedx.org/bom", subject, false, nil); err != nil {
 		t.Fatalf("seeding undecodable cyclonedx referrer: %v", err)
 	}
 

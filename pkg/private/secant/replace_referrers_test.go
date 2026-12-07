@@ -69,16 +69,16 @@ func TestMatchingBundleReferrers_ManifestSourced(t *testing.T) {
 
 	// Two successive status writes for the same predicate type. Distinct
 	// payloads give them distinct digests, mirroring two real referrers.
-	if err := writeBundleReferrer(subject, []byte(`{"bundle":"one"}`), testPredicateType, nil, false, nil); err != nil {
+	if _, err := writeBundleReferrer(subject, []byte(`{"bundle":"one"}`), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writing first referrer: %v", err)
 	}
-	if err := writeBundleReferrer(subject, []byte(`{"bundle":"two"}`), testPredicateType, nil, false, nil); err != nil {
+	if _, err := writeBundleReferrer(subject, []byte(`{"bundle":"two"}`), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writing second referrer: %v", err)
 	}
 
 	opts := []ociremote.Option{ociremote.WithRemoteOptions()}
 
-	matching, err := matchingBundleReferrers(subject, testPredicateType, opts, nil)
+	matching, err := matchingBundleReferrers(subject, testPredicateType, opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestMatchingBundleReferrers_ManifestSourced(t *testing.T) {
 	}
 
 	// A different predicate type must match neither.
-	other, err := matchingBundleReferrers(subject, "https://example.com/other/v1", opts, nil)
+	other, err := matchingBundleReferrers(subject, "https://example.com/other/v1", opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers (other): %v", err)
 	}
@@ -95,17 +95,28 @@ func TestMatchingBundleReferrers_ManifestSourced(t *testing.T) {
 		t.Fatalf("expected 0 matching referrers for unrelated predicate type, got %d", len(other))
 	}
 
-	// End-to-end REPLACE deletes every matching referrer (the caller then writes
-	// the single replacement). Afterwards nothing matches.
-	shouldWrite, err := resolveBundleConflict(subject, testPredicateType, []byte(`{"bundle":"three"}`), Replace, nil, nil, opts)
+	// REPLACE supersedes every matching referrer but deletes nothing until
+	// the caller retires them after its write. Afterwards nothing matches.
+	shouldWrite, superseded, err := resolveBundleConflict(subject, testPredicateType, []byte(`{"bundle":"three"}`), Replace, nil, nil, opts)
 	if err != nil {
 		t.Fatalf("resolveBundleConflict(Replace): %v", err)
 	}
 	if !shouldWrite {
 		t.Fatal("expected REPLACE to request a write")
 	}
+	if len(superseded) != 2 {
+		t.Fatalf("expected REPLACE to supersede 2 referrers, got %d", len(superseded))
+	}
+	if still, err := matchingBundleReferrers(subject, testPredicateType, opts); err != nil {
+		t.Fatal(err)
+	} else if len(still) != 2 {
+		t.Fatalf("resolveBundleConflict deleted referrers: %d remain, want 2", len(still))
+	}
+	if err := retireSuperseded(subject, superseded, nil, nil); err != nil {
+		t.Fatalf("retireSuperseded: %v", err)
+	}
 
-	remaining, err := matchingBundleReferrers(subject, testPredicateType, opts, nil)
+	remaining, err := matchingBundleReferrers(subject, testPredicateType, opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers after REPLACE: %v", err)
 	}
@@ -128,28 +139,31 @@ func TestResolveBundleConflict_SkipSame(t *testing.T) {
 	subject := pushImage(t, repo, img)
 
 	payload := []byte(`{"_type":"https://in-toto.io/Statement/v1"}`)
-	if err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, payload), testPredicateType, nil, false, nil); err != nil {
+	if _, err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, payload), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writing referrer: %v", err)
 	}
 	// A superseded prior from an earlier write with a different payload,
 	// mirroring the bundle-per-epoch accumulation a retention policy that
 	// cannot see referrer manifests never reaps.
-	if err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, []byte(`{"_type":"stale"}`)), testPredicateType, nil, false, nil); err != nil {
+	if _, err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, []byte(`{"_type":"stale"}`)), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writing superseded referrer: %v", err)
 	}
 
 	opts := []ociremote.Option{ociremote.WithRemoteOptions()}
 
 	// Identical payload present: SKIPSAME must skip the write, keep the
-	// identical bundle, and delete the superseded one.
-	shouldWrite, err := resolveBundleConflict(subject, testPredicateType, payload, SkipSame, testIdentity(t, defaultTestSigner), nil, opts)
+	// identical bundle, and supersede the other one.
+	shouldWrite, superseded, err := resolveBundleConflict(subject, testPredicateType, payload, SkipSame, testIdentity(t, defaultTestSigner), nil, opts)
 	if err != nil {
 		t.Fatalf("resolveBundleConflict(SkipSame, identical): %v", err)
 	}
 	if shouldWrite {
 		t.Error("expected SKIPSAME to skip an identical payload")
 	}
-	matching, err := matchingBundleReferrers(subject, testPredicateType, opts, nil)
+	if err := retireSuperseded(subject, superseded, nil, nil); err != nil {
+		t.Fatalf("retireSuperseded: %v", err)
+	}
+	matching, err := matchingBundleReferrers(subject, testPredicateType, opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers after identical: %v", err)
 	}
@@ -162,15 +176,18 @@ func TestResolveBundleConflict_SkipSame(t *testing.T) {
 		t.Errorf("kept payload: got = %s, want = %s", kept.payload, payload)
 	}
 
-	// Different payload: SKIPSAME must delete the prior and request the write.
-	shouldWrite, err = resolveBundleConflict(subject, testPredicateType, []byte(`{"_type":"differs"}`), SkipSame, testIdentity(t, defaultTestSigner), nil, opts)
+	// Different payload: SKIPSAME must supersede the prior and request the write.
+	shouldWrite, superseded, err = resolveBundleConflict(subject, testPredicateType, []byte(`{"_type":"differs"}`), SkipSame, testIdentity(t, defaultTestSigner), nil, opts)
 	if err != nil {
 		t.Fatalf("resolveBundleConflict(SkipSame, different): %v", err)
 	}
 	if !shouldWrite {
 		t.Error("expected SKIPSAME to write a novel payload")
 	}
-	remaining, err := matchingBundleReferrers(subject, testPredicateType, opts, nil)
+	if err := retireSuperseded(subject, superseded, nil, nil); err != nil {
+		t.Fatalf("retireSuperseded: %v", err)
+	}
+	remaining, err := matchingBundleReferrers(subject, testPredicateType, opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers after different: %v", err)
 	}
@@ -223,22 +240,32 @@ func TestReplaceNoDangling(t *testing.T) {
 			ociOpts := []ociremote.Option{ociremote.WithRemoteOptions()}
 
 			// First write.
-			if _, err := resolveBundleConflict(subject, testPredicateType, bundleN(1), Replace, nil, nil, ociOpts); err != nil {
+			_, superseded, err := resolveBundleConflict(subject, testPredicateType, bundleN(1), Replace, nil, nil, ociOpts)
+			if err != nil {
 				t.Fatalf("first resolveBundleConflict: %v", err)
 			}
-			if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, false, nil); err != nil {
+			written, err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, false, nil)
+			if err != nil {
 				t.Fatalf("first writeBundleReferrer: %v", err)
+			}
+			if err := retireSuperseded(subject, superseded, &written, nil); err != nil {
+				t.Fatalf("first retireSuperseded: %v", err)
 			}
 
 			// Second Replace write for the same subject + predicate type. On the
-			// fallback topology, pre-fix this fails inside commitSubjectReferrers
-			// because the fallback index still lists the referrer deleted by
-			// resolveBundleConflict.
-			if _, err := resolveBundleConflict(subject, testPredicateType, bundleN(2), Replace, nil, nil, ociOpts); err != nil {
+			// fallback topology the write appends to an index that still lists
+			// the first referrer, and retireSuperseded must both delete it and
+			// prune it from the index.
+			_, superseded, err = resolveBundleConflict(subject, testPredicateType, bundleN(2), Replace, nil, nil, ociOpts)
+			if err != nil {
 				t.Fatalf("second resolveBundleConflict: %v", err)
 			}
-			if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil); err != nil {
+			written, err = writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil)
+			if err != nil {
 				t.Fatalf("second writeBundleReferrer: %v", err)
+			}
+			if err := retireSuperseded(subject, superseded, &written, nil); err != nil {
+				t.Fatalf("second retireSuperseded: %v", err)
 			}
 
 			// Exactly one referrer must remain after the second Replace.
@@ -256,7 +283,7 @@ func TestReplaceNoDangling(t *testing.T) {
 
 // TestPruneFallbackReferrersClearsDangling isolates the fallback-index dangling
 // bug from the referrer-matching bug. It writes a referrer, deletes its manifest
-// the way resolveBundleConflict's REPLACE branch does (remote.Delete, which does
+// the way retireSuperseded does (remote.Delete, which does
 // not touch the fallback index), and then verifies that a fresh write succeeds.
 // It is inherently fallback-specific: a native-referrers registry has no
 // fallback index to leave dangling.
@@ -275,11 +302,11 @@ func TestPruneFallbackReferrersClearsDangling(t *testing.T) {
 	subject := pushImage(t, repo, img)
 
 	// Write a first referrer.
-	if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, false, nil); err != nil {
+	if _, err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("first writeBundleReferrer: %v", err)
 	}
 
-	// Find and delete it by digest, mirroring resolveBundleConflict's delete loop.
+	// Find and delete it by digest, mirroring retireSuperseded's delete loop.
 	raws := referrerManifests(t, subject)
 	if len(raws) != 1 {
 		t.Fatalf("expected 1 referrer after first write, got %d", len(raws))
@@ -307,7 +334,7 @@ func TestPruneFallbackReferrersClearsDangling(t *testing.T) {
 	}
 
 	// A subsequent write must succeed and leave exactly one referrer.
-	if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil); err != nil {
+	if _, err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("second writeBundleReferrer (dangling fallback entry): %v", err)
 	}
 	if got := referrerManifests(t, subject); len(got) != 1 {
@@ -339,7 +366,7 @@ func TestBundleReferrerMatches(t *testing.T) {
 
 	// One real referrer manifest carrying testPredicateType, so the slow path has
 	// an authoritative manifest to consult.
-	if err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, false, nil); err != nil {
+	if _, err := writeBundleReferrer(subject, bundleN(1), testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writeBundleReferrer: %v", err)
 	}
 	idx, err := remote.Referrers(subject)
@@ -487,7 +514,7 @@ func TestResolveBundleConflict_StaleReferrersIndex(t *testing.T) {
 		}
 		subject := pushImage(t, repo, img)
 
-		if err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, payload), testPredicateType, nil, false, nil); err != nil {
+		if _, err := writeBundleReferrer(subject, bundleWithDSSEPayload(t, payload), testPredicateType, nil, false, nil); err != nil {
 			t.Fatalf("writing referrer: %v", err)
 		}
 
@@ -525,7 +552,7 @@ func TestResolveBundleConflict_StaleReferrersIndex(t *testing.T) {
 	t.Run("replace tolerates ghost delete", func(t *testing.T) {
 		subject := stageStaleIndex(t)
 
-		shouldWrite, err := resolveBundleConflict(subject, testPredicateType, bundleN(2), Replace, nil, nil, opts)
+		shouldWrite, superseded, err := resolveBundleConflict(subject, testPredicateType, bundleN(2), Replace, nil, nil, opts)
 		if err != nil {
 			t.Fatalf("resolveBundleConflict(Replace) on stale index: %v", err)
 		}
@@ -533,10 +560,14 @@ func TestResolveBundleConflict_StaleReferrersIndex(t *testing.T) {
 			t.Fatal("expected REPLACE to request a write")
 		}
 
-		// The ghost must also have been pruned from the index so the
-		// subsequent write commits a consistent one.
-		if err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil); err != nil {
+		// Resolving must already have pruned the ghost from the index, or
+		// the write would re-PUT it and the registry reject the index.
+		written, err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil)
+		if err != nil {
 			t.Fatalf("writeBundleReferrer after stale REPLACE: %v", err)
+		}
+		if err := retireSuperseded(subject, superseded, &written, nil); err != nil {
+			t.Fatalf("retireSuperseded on stale index: %v", err)
 		}
 		if got := referrerManifests(t, subject); len(got) != 1 {
 			t.Fatalf("expected exactly 1 referrer after REPLACE, got %d", len(got))
@@ -549,7 +580,7 @@ func TestResolveBundleConflict_StaleReferrersIndex(t *testing.T) {
 
 		// The ghost's payload was identical, but a deleted referrer cannot
 		// satisfy SKIPSAME — the write must proceed.
-		shouldWrite, err := resolveBundleConflict(subject, testPredicateType, payload, SkipSame, testIdentity(t, defaultTestSigner), nil, opts)
+		shouldWrite, _, err := resolveBundleConflict(subject, testPredicateType, payload, SkipSame, testIdentity(t, defaultTestSigner), nil, opts)
 		if err != nil {
 			t.Fatalf("resolveBundleConflict(SkipSame) on stale index: %v", err)
 		}
@@ -581,4 +612,14 @@ func assertFallbackIndexConsistent(t *testing.T, subject name.Digest) {
 			t.Errorf("fallback index references missing manifest %s: %v", desc.Digest, err)
 		}
 	}
+}
+
+// matchingBundleReferrers returns referrer descriptors for digest that are
+// sigstore bundles carrying predicateType.
+func matchingBundleReferrers(digest name.Digest, predicateType string, opts []ociremote.Option) ([]v1.Descriptor, error) {
+	byType, err := bundleReferrersByPredicateType(digest, opts, nil)
+	if err != nil {
+		return nil, err
+	}
+	return byType[predicateType], nil
 }

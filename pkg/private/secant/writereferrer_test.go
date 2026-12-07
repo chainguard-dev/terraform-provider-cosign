@@ -111,7 +111,7 @@ func TestWriteBundleReferrerParity(t *testing.T) {
 	if err := ociremote.WriteAttestationNewBundleFormat(cosignD, testBundleBytes, testPredicateType); err != nil {
 		t.Fatalf("cosign WriteAttestationNewBundleFormat: %v", err)
 	}
-	if err := writeBundleReferrer(forkD, testBundleBytes, testPredicateType, nil, false, nil); err != nil {
+	if _, err := writeBundleReferrer(forkD, testBundleBytes, testPredicateType, nil, false, nil); err != nil {
 		t.Fatalf("writeBundleReferrer: %v", err)
 	}
 
@@ -147,7 +147,7 @@ func TestWriteBundleReferrerVerbatimSubject(t *testing.T) {
 		Size:      1234,
 	}
 
-	if err := writeBundleReferrer(d, testBundleBytes, testPredicateType, subject, false, nil); err != nil {
+	if _, err := writeBundleReferrer(d, testBundleBytes, testPredicateType, subject, false, nil); err != nil {
 		t.Fatalf("writeBundleReferrer: %v", err)
 	}
 
@@ -337,7 +337,7 @@ func TestWriteBundleReferrerRejectsInvalidSubject(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			repo := setupTestRepo(t)
 			d := repo.Digest(d0)
-			err := writeBundleReferrer(d, testBundleBytes, testPredicateType, &tt.subject, tt.synthetic, nil)
+			_, err := writeBundleReferrer(d, testBundleBytes, testPredicateType, &tt.subject, tt.synthetic, nil)
 			if err == nil {
 				t.Fatal("writeBundleReferrer() succeeded")
 			}
@@ -363,7 +363,7 @@ func TestWriteBundleReferrerSyntheticSubject(t *testing.T) {
 	}
 	subject := &v1.Descriptor{MediaType: types.OCIManifestSchema1, Digest: h}
 
-	if err := writeBundleReferrer(d, testBundleBytes, testPredicateType, subject, true, nil); err != nil {
+	if _, err := writeBundleReferrer(d, testBundleBytes, testPredicateType, subject, true, nil); err != nil {
 		t.Fatalf("writeBundleReferrer() = %v", err)
 	}
 	raws := referrerManifests(t, d)
@@ -386,7 +386,7 @@ func TestWriteBundleReferrerNilSubjectMissing(t *testing.T) {
 	repo := setupTestRepo(t)
 	d := repo.Digest("sha256:" + strings.Repeat("cd", 32))
 
-	if err := writeBundleReferrer(d, testBundleBytes, testPredicateType, nil, false, nil); err == nil {
+	if _, err := writeBundleReferrer(d, testBundleBytes, testPredicateType, nil, false, nil); err == nil {
 		t.Fatal("expected error for missing subject with nil descriptor, got nil")
 	}
 }
