@@ -19,7 +19,7 @@ import (
 // d was signed by.
 func bundleSigners(t *testing.T, d name.Digest, predicateType string) []certIdentity {
 	t.Helper()
-	matching, err := matchingBundleReferrers(d, predicateType, nil, nil)
+	matching, err := matchingBundleReferrers(d, predicateType, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -395,5 +396,52 @@ func TestHasReferrersAPI(t *testing.T) {
 	reg.failing(func(*http.Request) bool { return true })
 	if _, err := hasReferrersAPI(testDigests(t, repo, "f", 1)[0], nil); err == nil {
 		t.Error("hasReferrersAPI() succeeded against a failing registry")
+	}
+}
+
+// TestSupersedeRecoversFromDanglingFallbackEntry pins that a fallback index
+// left listing a deleted referrer, as by a delete whose prune then failed,
+// does not block the next supersede. The write re-PUTs the index, and the
+// in-memory registry, like any that validates index members, rejects one that
+// names a missing manifest, so the entry must be pruned before the write.
+func TestSupersedeRecoversFromDanglingFallbackEntry(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		pt   string
+		run  func(t *testing.T, conflict string, d name.Digest, n int) error
+	}{
+		{"sign", ctypes.CosignSignPredicateType, func(t *testing.T, conflict string, d name.Digest, n int) error {
+			return signWith(ctx, conflict, map[string]any{"run": float64(n)}, &fakeContentSigner{t: t}, testSubjects(t, []name.Digest{d}))
+		}},
+		{"attest", testSBOMType, func(t *testing.T, conflict string, d name.Digest, n int) error {
+			return attestWith(t, ctx, conflict, &fakeContentSigner{t: t}, d, fmt.Sprintf(`{"run":%d}`, n))
+		}},
+	} {
+		for _, conflict := range []string{SkipSame, Replace} {
+			t.Run(tc.name+"/"+conflict, func(t *testing.T) {
+				repo, _ := newFaultyTestRepo(t, false)
+				d := testDigests(t, repo, "a", 1)[0]
+				if err := tc.run(t, conflict, d, 1); err != nil {
+					t.Fatal(err)
+				}
+				matching, err := matchingBundleReferrers(d, tc.pt, nil)
+				if err != nil || len(matching) != 1 {
+					t.Fatalf("got %d referrers (%v), want 1", len(matching), err)
+				}
+				// Delete without pruning the fallback index.
+				if err := remote.Delete(d.Digest(matching[0].Digest.String())); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := tc.run(t, conflict, d, 2); err != nil {
+					t.Fatalf("supersede over a dangling fallback entry: %v", err)
+				}
+				if got := len(bundlePayloads(t, d, tc.pt)); got != 1 {
+					t.Errorf("got %d bundles, want 1", got)
+				}
+				assertFallbackIndexConsistent(t, d)
+			})
+		}
 	}
 }

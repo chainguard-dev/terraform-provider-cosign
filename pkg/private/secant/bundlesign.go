@@ -710,16 +710,21 @@ func attestBundleSubject(ctx context.Context, conflict string, statements []*typ
 			}
 		}
 
-		existing, err := bundleReferrersByPredicateType(subject, ociOpts, ropt)
+		existing, missing, err := listBundleReferrers(subject, ociOpts, ropt)
 		if err != nil {
 			return fmt.Errorf("resolving conflict for %q: %w", subject.String(), err)
 		}
+		var allSuperseded []v1.Descriptor
 		for i, stmt := range statements {
 			shouldWrite, stale, err := supersedeBundleReferrers(subject, stmt.Payload, conflict, existing[predicateTypes[i]], identity, ropt)
 			if err != nil {
 				return fmt.Errorf("resolving conflict for %q: %w", subject.String(), err)
 			}
 			write[i], superseded[i] = shouldWrite, stale
+			allSuperseded = append(allSuperseded, stale...)
+		}
+		if err := pruneMissingReferrers(subject, missing, allSuperseded, ropt); err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf("unknown conflict mode: %q", conflict)
@@ -791,8 +796,9 @@ func attestBundleSubject(ctx context.Context, conflict string, statements []*typ
 // It returns whether the caller should write, and the existing referrers the
 // write supersedes, which the caller deletes with retireSuperseded once the
 // write has succeeded (or right away when there is nothing to write). It
-// deletes nothing itself, so a failed sign or write leaves the previous bundle
-// in place.
+// deletes no referrer itself, so a failed sign or write leaves the previous
+// bundle in place. It does drop referrers whose manifests are already gone
+// from a fallback-tag index (see pruneMissingReferrers).
 //
 // REPLACE supersedes every matching referrer; SKIPSAME keeps one whose payload
 // is byte-identical to the pending write, or that already says the same about
@@ -811,11 +817,18 @@ func resolveBundleConflict(digest name.Digest, predicateType string, newPayload 
 		return false, nil, fmt.Errorf("unknown conflict mode: %q", conflict)
 	}
 
-	matching, err := matchingBundleReferrers(digest, predicateType, opts, ropt)
+	byType, missing, err := listBundleReferrers(digest, opts, ropt)
 	if err != nil {
 		return false, nil, err
 	}
-	return supersedeBundleReferrers(digest, newPayload, conflict, matching, identity, ropt)
+	shouldWrite, superseded, err := supersedeBundleReferrers(digest, newPayload, conflict, byType[predicateType], identity, ropt)
+	if err != nil {
+		return false, nil, err
+	}
+	if err := pruneMissingReferrers(digest, missing, superseded, ropt); err != nil {
+		return false, nil, err
+	}
+	return shouldWrite, superseded, nil
 }
 
 // supersedeBundleReferrers applies the conflict policy to a pending bundle
@@ -958,6 +971,39 @@ func statementCovers(existing, pending []byte, digest name.Digest) bool {
 	return haveSubject != nil && wantSubject != nil && reflect.DeepEqual(haveSubject, wantSubject)
 }
 
+// pruneMissingReferrers drops from subject's fallback-tag index the referrers
+// whose manifests are already gone: missing, which the listing found gone, and
+// any of superseded that no longer exists. A referrer write re-PUTs the index
+// with every entry it lists, and a registry that validates index members
+// rejects one naming a missing manifest, so such an entry must go before the
+// write, not after it with the rest of superseded. It leaves live referrers
+// alone and is a no-op on a registry with the native Referrers API.
+func pruneMissingReferrers(subject name.Digest, missing []v1.Hash, superseded []v1.Descriptor, ropt []remote.Option) error {
+	if len(missing) == 0 && len(superseded) == 0 {
+		return nil
+	}
+	native, err := hasReferrersAPI(subject, ropt)
+	if err != nil {
+		return err
+	}
+	if native {
+		return nil
+	}
+	gone := slices.Clone(missing)
+	for _, m := range superseded {
+		_, err := remote.Head(subject.Digest(m.Digest.String()), ropt...)
+		if isReferrerNotFound(err) {
+			gone = append(gone, m.Digest)
+		} else if err != nil {
+			return fmt.Errorf("checking referrer %s of %q: %w", m.Digest, subject.String(), err)
+		}
+	}
+	if err := pruneFallbackIndex(subject, gone, ropt); err != nil {
+		return fmt.Errorf("pruning fallback referrers for %q: %w", subject.String(), err)
+	}
+	return nil
+}
+
 // pruneFallbackReferrers removes the given descriptors from the sha256-<subject>
 // fallback-tag index, if one exists. On a registry that serves the native
 // Referrers API it touches no tag: such a registry computes referrers itself,
@@ -976,6 +1022,16 @@ func pruneFallbackReferrers(subject name.Digest, deleted []v1.Hash, ropt []remot
 		return err
 	}
 	if native {
+		return nil
+	}
+	return pruneFallbackIndex(subject, deleted, ropt)
+}
+
+// pruneFallbackIndex removes the given descriptors from the sha256-<subject>
+// fallback-tag index, if one exists. Callers have established that the
+// registry lacks the native Referrers API.
+func pruneFallbackIndex(subject name.Digest, deleted []v1.Hash, ropt []remote.Option) error {
+	if len(deleted) == 0 {
 		return nil
 	}
 
@@ -1064,32 +1120,33 @@ const bundleMediaTypePrefix = "application/vnd.dev.sigstore.bundle"
 // bundleReferrersByPredicateType lists digest's referrers once and returns the
 // sigstore bundles among them, grouped by the predicate type each carries.
 func bundleReferrersByPredicateType(digest name.Digest, opts []ociremote.Option, ropt []remote.Option) (map[string][]v1.Descriptor, error) {
+	byType, _, err := listBundleReferrers(digest, opts, ropt)
+	return byType, err
+}
+
+// listBundleReferrers is bundleReferrersByPredicateType that also returns the
+// listed referrers it found already gone (see bundleReferrerKind).
+func listBundleReferrers(digest name.Digest, opts []ociremote.Option, ropt []remote.Option) (map[string][]v1.Descriptor, []v1.Hash, error) {
 	idx, err := ociremote.Referrers(digest, "", opts...)
 	if err != nil {
-		return nil, fmt.Errorf("listing referrers: %w", err)
+		return nil, nil, fmt.Errorf("listing referrers: %w", err)
 	}
 
 	byType := map[string][]v1.Descriptor{}
+	var missing []v1.Hash
 	for _, m := range idx.Manifests {
-		predicateType, ok, err := bundleReferrerPredicateType(digest.Repository, m, ropt)
+		predicateType, ok, gone, err := bundleReferrerKind(digest.Repository, m, ropt)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if gone {
+			missing = append(missing, m.Digest)
 		}
 		if ok {
 			byType[predicateType] = append(byType[predicateType], m)
 		}
 	}
-	return byType, nil
-}
-
-// matchingBundleReferrers returns referrer descriptors for digest that are
-// sigstore bundles carrying predicateType.
-func matchingBundleReferrers(digest name.Digest, predicateType string, opts []ociremote.Option, ropt []remote.Option) ([]v1.Descriptor, error) {
-	byType, err := bundleReferrersByPredicateType(digest, opts, ropt)
-	if err != nil {
-		return nil, err
-	}
-	return byType[predicateType], nil
+	return byType, missing, nil
 }
 
 // bundleReferrerPredicateType reports whether the referrer described by m is a
@@ -1101,11 +1158,19 @@ func matchingBundleReferrers(digest name.Digest, predicateType string, opts []oc
 // go-containerregistry's tag-schema fallback, whose index descriptors carry an
 // artifactType but no annotations.
 func bundleReferrerPredicateType(repo name.Repository, m v1.Descriptor, ropt []remote.Option) (string, bool, error) {
+	pt, ok, _, err := bundleReferrerKind(repo, m, ropt)
+	return pt, ok, err
+}
+
+// bundleReferrerKind is bundleReferrerPredicateType that also reports whether
+// it found the referrer's manifest gone. Only the slow path reads the
+// manifest, so a gone referrer the fast path accepts is not reported.
+func bundleReferrerKind(repo name.Repository, m v1.Descriptor, ropt []remote.Option) (string, bool, bool, error) {
 	// Fast path: the index descriptor already carries what we need (zot, GAR, …),
 	// so no per-referrer manifest fetch is required.
 	if strings.HasPrefix(m.ArtifactType, bundleMediaTypePrefix) {
 		if pt, ok := m.Annotations[ociremote.BundlePredicateType]; ok {
-			return pt, true, nil
+			return pt, true, false, nil
 		}
 	}
 
@@ -1118,15 +1183,15 @@ func bundleReferrerPredicateType(repo name.Repository, m v1.Descriptor, ropt []r
 	if err != nil {
 		if isReferrerNotFound(err) {
 			// Dangling fallback-index entry for an already-deleted referrer.
-			return "", false, nil
+			return "", false, true, nil
 		}
-		return "", false, err
+		return "", false, false, err
 	}
 	if !strings.HasPrefix(at, bundleMediaTypePrefix) {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	pt, ok := ann[ociremote.BundlePredicateType]
-	return pt, ok, nil
+	return pt, ok, false, nil
 }
 
 // bundleReferrerMatches reports whether the referrer described by m is a

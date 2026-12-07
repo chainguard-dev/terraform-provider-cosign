@@ -78,7 +78,7 @@ func TestMatchingBundleReferrers_ManifestSourced(t *testing.T) {
 
 	opts := []ociremote.Option{ociremote.WithRemoteOptions()}
 
-	matching, err := matchingBundleReferrers(subject, testPredicateType, opts, nil)
+	matching, err := matchingBundleReferrers(subject, testPredicateType, opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestMatchingBundleReferrers_ManifestSourced(t *testing.T) {
 	}
 
 	// A different predicate type must match neither.
-	other, err := matchingBundleReferrers(subject, "https://example.com/other/v1", opts, nil)
+	other, err := matchingBundleReferrers(subject, "https://example.com/other/v1", opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers (other): %v", err)
 	}
@@ -107,7 +107,7 @@ func TestMatchingBundleReferrers_ManifestSourced(t *testing.T) {
 	if len(superseded) != 2 {
 		t.Fatalf("expected REPLACE to supersede 2 referrers, got %d", len(superseded))
 	}
-	if still, err := matchingBundleReferrers(subject, testPredicateType, opts, nil); err != nil {
+	if still, err := matchingBundleReferrers(subject, testPredicateType, opts); err != nil {
 		t.Fatal(err)
 	} else if len(still) != 2 {
 		t.Fatalf("resolveBundleConflict deleted referrers: %d remain, want 2", len(still))
@@ -116,7 +116,7 @@ func TestMatchingBundleReferrers_ManifestSourced(t *testing.T) {
 		t.Fatalf("retireSuperseded: %v", err)
 	}
 
-	remaining, err := matchingBundleReferrers(subject, testPredicateType, opts, nil)
+	remaining, err := matchingBundleReferrers(subject, testPredicateType, opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers after REPLACE: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestResolveBundleConflict_SkipSame(t *testing.T) {
 	if err := retireSuperseded(subject, superseded, nil, nil); err != nil {
 		t.Fatalf("retireSuperseded: %v", err)
 	}
-	matching, err := matchingBundleReferrers(subject, testPredicateType, opts, nil)
+	matching, err := matchingBundleReferrers(subject, testPredicateType, opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers after identical: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestResolveBundleConflict_SkipSame(t *testing.T) {
 	if err := retireSuperseded(subject, superseded, nil, nil); err != nil {
 		t.Fatalf("retireSuperseded: %v", err)
 	}
-	remaining, err := matchingBundleReferrers(subject, testPredicateType, opts, nil)
+	remaining, err := matchingBundleReferrers(subject, testPredicateType, opts)
 	if err != nil {
 		t.Fatalf("matchingBundleReferrers after different: %v", err)
 	}
@@ -560,15 +560,14 @@ func TestResolveBundleConflict_StaleReferrersIndex(t *testing.T) {
 			t.Fatal("expected REPLACE to request a write")
 		}
 
-		// Unlike the in-memory registry, a registry that does not validate
-		// index members accepts the write with the ghost still listed. Model
-		// that by retiring (deleting and pruning the ghost) before the write,
-		// then check the index ends consistent.
-		if err := retireSuperseded(subject, superseded, nil, nil); err != nil {
-			t.Fatalf("retireSuperseded on stale index: %v", err)
-		}
-		if _, err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil); err != nil {
+		// Resolving must already have pruned the ghost from the index, or
+		// the write would re-PUT it and the registry reject the index.
+		written, err := writeBundleReferrer(subject, bundleN(2), testPredicateType, nil, false, nil)
+		if err != nil {
 			t.Fatalf("writeBundleReferrer after stale REPLACE: %v", err)
+		}
+		if err := retireSuperseded(subject, superseded, &written, nil); err != nil {
+			t.Fatalf("retireSuperseded on stale index: %v", err)
 		}
 		if got := referrerManifests(t, subject); len(got) != 1 {
 			t.Fatalf("expected exactly 1 referrer after REPLACE, got %d", len(got))
@@ -613,4 +612,14 @@ func assertFallbackIndexConsistent(t *testing.T, subject name.Digest) {
 			t.Errorf("fallback index references missing manifest %s: %v", desc.Digest, err)
 		}
 	}
+}
+
+// matchingBundleReferrers returns referrer descriptors for digest that are
+// sigstore bundles carrying predicateType.
+func matchingBundleReferrers(digest name.Digest, predicateType string, opts []ociremote.Option) ([]v1.Descriptor, error) {
+	byType, err := bundleReferrersByPredicateType(digest, opts, nil)
+	if err != nil {
+		return nil, err
+	}
+	return byType[predicateType], nil
 }
