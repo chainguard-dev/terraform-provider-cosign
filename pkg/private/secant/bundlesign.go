@@ -60,6 +60,10 @@ type BundleSigner struct {
 	keypair         sign.Keypair
 	certs           sign.CertificateProvider
 	transport       http.RoundTripper
+
+	// scSource, if set, supplies the signing config in place of
+	// signingConfig (see WithSigningConfigLoader).
+	scSource *signingConfigSource
 }
 
 // BundleSignerOption customizes a BundleSigner at construction.
@@ -70,6 +74,9 @@ type bundleSignerConfig struct {
 	trustedMaterial root.TrustedMaterial
 	certs           sign.CertificateProvider
 	transport       http.RoundTripper
+	loader          SigningConfigLoader
+	loaderTTL       time.Duration
+	now             func() time.Time
 }
 
 // WithSigningConfig overrides the SigningConfig that would otherwise be loaded
@@ -110,6 +117,21 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 	for _, opt := range opts {
 		opt(cfg)
 	}
+	var scSource *signingConfigSource
+	if cfg.loader != nil {
+		if cfg.signingConfig != nil {
+			return nil, errors.New("WithSigningConfig and WithSigningConfigLoader can't be combined")
+		}
+		if cfg.loaderTTL <= 0 {
+			return nil, errors.New("WithSigningConfigLoader needs a positive TTL")
+		}
+		var err error
+		scSource, err = newSigningConfigSource(context.Background(), cfg.loader, cfg.loaderTTL, cfg.now, cfg.transport)
+		if err != nil {
+			return nil, fmt.Errorf("loading signing config: %w", err)
+		}
+		cfg.signingConfig = scSource.sc
+	}
 	if cfg.signingConfig == nil {
 		sc, err := cosign.SigningConfig()
 		if err != nil {
@@ -123,6 +145,12 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 			return nil, fmt.Errorf("loading trusted root from TUF: %w", err)
 		}
 		cfg.trustedMaterial = tr
+	}
+	if cfg.certs == nil && scSource != nil {
+		if _, err := scSource.fulcioProvider(); err != nil {
+			return nil, fmt.Errorf("creating fulcio client: %w", err)
+		}
+		cfg.certs = scSource
 	}
 	if cfg.certs == nil {
 		inner, err := fulcio.NewCertProvider(cfg.signingConfig, cfg.transport)
@@ -142,6 +170,7 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 		keypair:         keypair,
 		certs:           cfg.certs,
 		transport:       cfg.transport,
+		scSource:        scSource,
 	}, nil
 }
 
@@ -222,6 +251,16 @@ func (bs *BundleSigner) signContentOnce(ctx context.Context, content sign.Conten
 	}
 
 	bundle, err := bs.signData(ctx, content, idToken)
+	if errors.Is(err, errSelectingRekorLogs) && bs.scSource != nil {
+		// A rotated Rekor shard may have retired every log in the
+		// config. Selection fails before any request, so it is safe to
+		// reload the config and sign again.
+		if changed, rerr := bs.scSource.refresh(ctx); rerr != nil {
+			err = fmt.Errorf("%w (%w)", err, rerr)
+		} else if changed {
+			bundle, err = bs.signData(ctx, content, idToken)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("signing bundle: %w", err)
 	}
