@@ -3,10 +3,16 @@ package secant
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -120,6 +126,61 @@ func TestIsTransientSignError(t *testing.T) {
 		if got := isTransientSignError(errorString(tc.msg)); got != tc.want {
 			t.Errorf("isTransientSignError(%q) = %v, want %v", tc.msg, got, tc.want)
 		}
+	}
+
+	// Dial failures arrive as the wrapped errors net/http produces, not as
+	// a status in the message.
+	dial := func(inner error) error {
+		return fmt.Errorf("adding rekor v2 entry: getting response: %w", &url.Error{
+			Op: "Post", URL: "https://rekor.example/api/v2/log/entries",
+			Err: &net.OpError{Op: "dial", Net: "tcp", Err: inner},
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"connection refused", dial(&os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}), true},
+		{"connection reset", dial(&os.SyscallError{Syscall: "read", Err: syscall.ECONNRESET}), true},
+		{"no such host", dial(&net.DNSError{Err: "no such host", Name: "rekor.example", IsNotFound: true}), true},
+		{"resolver failure", dial(&net.DNSError{Err: "server misbehaving", Name: "rekor.example", IsTemporary: true}), true},
+		{"dial timeout", dial(&timeoutError{}), true},
+		{"permission denied", dial(&os.SyscallError{Syscall: "connect", Err: syscall.EACCES}), false},
+		{"context canceled", fmt.Errorf("adding rekor v2 entry: %w", context.Canceled), false},
+	} {
+		if got := isTransientSignError(tc.err); got != tc.want {
+			t.Errorf("isTransientSignError(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+// TestSignContentRetriesRefusedConnections points the Rekor v2 leg at a
+// closed port, so every upload fails at dial time, and checks that the sign
+// keeps trying until its deadline instead of giving up on the first refusal.
+// Each attempt fetches a fresh timestamp, so the TSA call count is the
+// attempt count.
+func TestSignContentRetriesRefusedConnections(t *testing.T) {
+	fastSignRetries(t)
+	tsa := &failing{}
+	fs := newFakeSigstore(t, map[string]func(http.Handler) http.Handler{"tsa": tsa.wrap})
+	fs.rekor.Close()
+	bs := fs.signer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, err := bs.SignContent(ctx, testDSSEContent)
+	if err == nil || !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("SignContent error = %v, want a refused connection", err)
+	}
+	if tsa.calls < 2 {
+		t.Errorf("sign attempts = %d, want at least 2", tsa.calls)
 	}
 }
 

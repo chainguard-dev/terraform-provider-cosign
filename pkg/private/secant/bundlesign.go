@@ -253,7 +253,14 @@ var signStatusError = regexp.MustCompile(`(?:Fulcio returned|timestamp authority
 
 // isTransientSignError reports whether err from signing is worth signing
 // again for: HTTP 429 or 5xx other than 501 (the statuses sigstore-go's own
-// retries cover), a timeout or a dropped connection.
+// retries cover), a timeout, a dropped or refused connection, or a name
+// that did not resolve.
+//
+// sigstore-go wraps its Fulcio and TSA clients in a retrying transport that
+// covers dial failures, but hands the Rekor v2 write client the transport
+// as is, so a refused connection or a resolver failure on that leg reaches
+// here on the first attempt. A host that is really gone keeps failing until
+// ctx ends, the same as one that keeps answering 503.
 func isTransientSignError(err error) bool {
 	if m := signStatusError.FindStringSubmatch(err.Error()); m != nil {
 		code, _ := strconv.Atoi(m[1])
@@ -262,7 +269,11 @@ func isTransientSignError(err error) bool {
 	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
 		return true
 	}
-	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // contentSigner is the part of BundleSigner that the bundle signing paths
