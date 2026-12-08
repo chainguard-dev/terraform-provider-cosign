@@ -170,11 +170,11 @@ func (s *signingConfigSource) reloadLocked(ctx context.Context) error {
 }
 
 // fulcioProvider returns the caching Fulcio client for the instance selected
-// from the current signing config, starting a new one when it changed.
-func (s *signingConfigSource) fulcioProvider() (sign.CertificateProvider, error) {
+// from sc, starting a new one when it changed.
+func (s *signingConfigSource) fulcioProvider(sc *root.SigningConfig) (sign.CertificateProvider, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	url, err := fulcio.SelectURL(s.sc, s.now())
+	url, err := fulcio.SelectURL(sc, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -186,10 +186,12 @@ func (s *signingConfigSource) fulcioProvider() (sign.CertificateProvider, error)
 }
 
 // GetCertificate gets a certificate from the Fulcio instance in the current
-// signing config. BundleSigner uses the source as its certificate provider
-// when it has no WithCertificateProvider, so LegacySigner shares it too.
+// signing config, reloading it first if it is due. BundleSigner uses the
+// source as its certificate provider when it has no WithCertificateProvider,
+// so LegacySigner shares it too and follows a Fulcio rotation without
+// SignContent being called.
 func (s *signingConfigSource) GetCertificate(ctx context.Context, keypair sign.Keypair, opts *sign.CertificateProviderOptions) ([]byte, error) {
-	p, err := s.fulcioProvider()
+	p, err := s.fulcioProvider(s.get(ctx))
 	if err != nil {
 		return nil, err
 	}

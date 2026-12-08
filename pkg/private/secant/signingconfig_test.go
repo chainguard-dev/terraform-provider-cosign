@@ -249,6 +249,28 @@ func TestSigningConfigReloadSwitchesFulcio(t *testing.T) {
 	}
 }
 
+// TestSigningConfigReloadsForCertificateRequests checks that a certificate
+// request alone, as LegacySigner and signerIdentity make, reloads a stale
+// config and follows a Fulcio change.
+func TestSigningConfigReloadsForCertificateRequests(t *testing.T) {
+	a, b := newCountedSigstore(t), newCountedSigstore(t)
+	clock := &testClock{t: time.Now()}
+	l := &scriptedLoader{sc: a.config(t)}
+	bs := loaderSigner(t, a.fakeSigstore, l, clock)
+
+	l.set(testSigningConfig(t, b.fulcio.URL, a.rekor.URL, a.tsa.URL, time.Now().Add(-time.Hour), time.Time{}), nil)
+	clock.advance(time.Hour)
+	if _, err := bs.signerIdentity(context.Background()); err != nil {
+		t.Fatalf("signerIdentity: %v", err)
+	}
+	if got := l.count(); got != 2 {
+		t.Errorf("loads = %d, want 2", got)
+	}
+	if got, want := [2]int32{a.fulcioHits.n.Load(), b.fulcioHits.n.Load()}, [2]int32{0, 1}; got != want {
+		t.Errorf("Fulcio requests (old, new) = %v, want %v", got, want)
+	}
+}
+
 func TestWithSigningConfigLoaderOptions(t *testing.T) {
 	a := newCountedSigstore(t)
 	sc := a.config(t)

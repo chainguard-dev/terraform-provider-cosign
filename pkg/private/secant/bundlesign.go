@@ -147,7 +147,7 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 		cfg.trustedMaterial = tr
 	}
 	if cfg.certs == nil && scSource != nil {
-		if _, err := scSource.fulcioProvider(); err != nil {
+		if _, err := scSource.fulcioProvider(scSource.sc); err != nil {
 			return nil, fmt.Errorf("creating fulcio client: %w", err)
 		}
 		cfg.certs = scSource
