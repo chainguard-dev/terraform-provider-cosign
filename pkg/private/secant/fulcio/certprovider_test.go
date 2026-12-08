@@ -291,10 +291,10 @@ func TestCachingCertProviderPrunesExpiredIdentities(t *testing.T) {
 		t.Fatalf("getting cert for B: %v", err)
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.certs.mu.Lock()
+	defer c.certs.mu.Unlock()
 	var got []string
-	for k := range c.certs {
+	for k := range c.certs.entries {
 		got = append(got, k.subject)
 	}
 	if len(got) != 1 || got[0] != orgB.subject {
