@@ -11,13 +11,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/types"
-	"github.com/google/certificate-transparency-go/x509"
-
 	"github.com/google/certificate-transparency-go/x509util"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
 	"github.com/sigstore/cosign/v3/pkg/oci"
@@ -42,23 +39,29 @@ type OIDCProvider interface {
 }
 
 // SignerVerifier implements types.CosignerSignerVerifier using "keyless" signatures.
-// If its signing certificate expires, it will refresh it by requesting a new cert from fulcio
-// using the same key.
+//
+// Every Cosign asks the provider for a token and signs as that token's
+// identity, so a provider that picks the identity from the context (as
+// apkauth does) gets a cert for each. Certs are cached per identity (the
+// token's issuer and subject) over one keypair until they near expiry, and
+// then refreshed from Fulcio with the same key.
 type SignerVerifier struct {
 	inner        signature.SignerVerifier
 	provider     OIDCProvider
 	fulcioClient api.LegacyClient
 
 	// shared, when set by NewSharedSigner, supplies certs in place of
-	// fulcioClient.
+	// fulcioClient, and caches them itself.
 	shared *sharedCerts
 
-	// Protects these fields from mutating from refresh().
-	sync.Mutex
-	cert    *x509.Certificate
-	certPEM []byte
-	chain   []byte
-	sct     []byte
+	// certs caches the certs fulcioClient issued, per identity.
+	certs certCache[legacyCert]
+}
+
+// legacyCert is a cert as the legacy Fulcio API returns it: the PEM-encoded
+// leaf and the PEM-encoded chain above it.
+type legacyCert struct {
+	certPEM, chainPEM []byte
 }
 
 // NewSigner returns a "keyless" fulcio signer.
@@ -77,38 +80,34 @@ func NewSigner(provider OIDCProvider, fulcioClient api.LegacyClient) (*SignerVer
 		inner:        inner,
 		provider:     provider,
 		fulcioClient: fulcioClient,
+		certs:        newCertCache[legacyCert](),
 	}
 
 	return sv, nil
 }
 
-func (sv *SignerVerifier) refresh(ctx context.Context) error {
-	tokenDone := phase.Start(ctx, phase.OIDCToken)
-	idToken, err := sv.provider.Provide(ctx, "sigstore")
-	tokenDone()
-	if err != nil {
-		return err
-	}
-
+// fetchCert requests a cert for the signing key as the identity of idToken
+// from Fulcio, verifies its SCT, and returns it with its expiry.
+func (sv *SignerVerifier) fetchCert(ctx context.Context, idToken string) (legacyCert, time.Time, error) {
 	flow := &oauthflow.StaticTokenGetter{RawToken: idToken}
 	tok, err := flow.GetIDToken(nil, oauth2.Config{})
 	if err != nil {
-		return err
+		return legacyCert{}, time.Time{}, err
 	}
 
 	publicKey, err := sv.inner.PublicKey()
 	if err != nil {
-		return err
+		return legacyCert{}, time.Time{}, err
 	}
 	pubBytes, err := cryptoutils.MarshalPublicKeyToPEM(publicKey)
 	if err != nil {
-		return err
+		return legacyCert{}, time.Time{}, err
 	}
 
 	// Sign the email address as part of the request
 	proof, err := sv.inner.SignMessage(strings.NewReader(tok.Subject))
 	if err != nil {
-		return err
+		return legacyCert{}, time.Time{}, err
 	}
 
 	cr := api.CertificateRequest{
@@ -122,7 +121,7 @@ func (sv *SignerVerifier) refresh(ctx context.Context) error {
 	resp, err := sv.fulcioClient.SigningCert(cr, tok.RawString)
 	certDone()
 	if err != nil {
-		return fmt.Errorf("retrieving cert: %w", err)
+		return legacyCert{}, time.Time{}, fmt.Errorf("retrieving cert: %w", err)
 	}
 
 	defer phase.Start(ctx, phase.SCTVerify)()
@@ -130,44 +129,50 @@ func (sv *SignerVerifier) refresh(ctx context.Context) error {
 	// Grab the PublicKeys for the CTFE, either from tuf or env.
 	pubKeys, err := cosign.GetCTLogPubs(ctx)
 	if err != nil {
-		return fmt.Errorf("getting CTFE public keys: %w", err)
+		return legacyCert{}, time.Time{}, fmt.Errorf("getting CTFE public keys: %w", err)
 	}
 
 	// verify the sct
 	if err := cosign.VerifySCT(ctx, resp.CertPEM, resp.ChainPEM, resp.SCT, pubKeys); err != nil {
-		return fmt.Errorf("verifying SCT: %w", err)
+		return legacyCert{}, time.Time{}, fmt.Errorf("verifying SCT: %w", err)
 	}
 
 	cert, err := x509util.CertificateFromPEM(resp.CertPEM)
 	if err != nil {
-		return fmt.Errorf("parsing cert PEM: %w", err)
+		return legacyCert{}, time.Time{}, fmt.Errorf("parsing cert PEM: %w", err)
 	}
 
-	sv.cert = cert
-	sv.certPEM = resp.CertPEM
-	sv.chain = resp.ChainPEM
-	sv.sct = resp.SCT
-
-	return nil
+	return legacyCert{certPEM: resp.CertPEM, chainPEM: resp.ChainPEM}, cert.NotAfter, nil
 }
 
-// certChain returns the PEM-encoded certificate and chain to sign with.
+// certChain returns the PEM-encoded certificate and chain to sign with for
+// the provider's current identity.
 func (sv *SignerVerifier) certChain(ctx context.Context) ([]byte, []byte, error) {
 	if sv.shared != nil {
 		return sv.sharedCertChain(ctx)
 	}
 
-	sv.Lock()
-	defer sv.Unlock()
-
-	// If this is our first cert or the cert is expired, we need to hit fulcio.
-	// Add 30 seconds of buffer to account for clock skew (gitsign does the same).
-	if sv.cert == nil || time.Now().Add(time.Second*30).After(sv.cert.NotAfter) {
-		if err := sv.refresh(ctx); err != nil {
-			return nil, nil, fmt.Errorf("refreshing fulcio cert: %w", err)
-		}
+	tokenDone := phase.Start(ctx, phase.OIDCToken)
+	idToken, err := sv.provider.Provide(ctx, "sigstore")
+	tokenDone()
+	if err != nil {
+		return nil, nil, fmt.Errorf("retrieving ID token: %w", err)
 	}
-	return sv.certPEM, sv.chain, nil
+	// The cache is keyed by the token's identity so a signer whose provider
+	// returns different tokens per call never signs as one identity with
+	// another's cert. Fulcio verifies the token; this only picks the entry.
+	key, err := tokenIdentity(idToken)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading ID token identity: %w", err)
+	}
+
+	c, err := sv.certs.get(ctx, key, func(ctx context.Context) (legacyCert, time.Time, error) {
+		return sv.fetchCert(ctx, idToken)
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("refreshing fulcio cert: %w", err)
+	}
+	return c.certPEM, c.chainPEM, nil
 }
 
 func (sv *SignerVerifier) SignMessage(message io.Reader, opts ...signature.SignOption) ([]byte, error) {

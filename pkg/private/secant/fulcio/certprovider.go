@@ -46,7 +46,8 @@ func NewCertProvider(sc *root.SigningConfig, transport http.RoundTripper) (sign.
 // token in the request) and per public key, so one CachingCertProvider is safe
 // to use for callers that sign as many identities, and to share across
 // keypairs. Concurrent requests for one identity and key coalesce onto a
-// single fetch, without blocking requests for others.
+// single fetch, without blocking requests for others. SignerVerifier keys
+// its legacy Fulcio certs the same way, through the same certCache.
 //
 // The identity is read from the token without verifying it, and a cache hit
 // returns a certificate without Fulcio seeing the token. CachingCertProvider
@@ -54,9 +55,7 @@ func NewCertProvider(sc *root.SigningConfig, transport http.RoundTripper) (sign.
 // provider, as BundleSigner does; don't pass it tokens from untrusted callers.
 type CachingCertProvider struct {
 	inner sign.CertificateProvider
-
-	mu    sync.Mutex // guards certs and every entry in it
-	certs map[certKey]*certEntry
+	certs certCache[[]byte]
 }
 
 // certKey identifies a cached certificate: the issuer and subject of the ID
@@ -65,24 +64,9 @@ type certKey struct {
 	issuer, subject, publicKey string
 }
 
-type certEntry struct {
-	der      []byte    // Cached DER-encoded certificate
-	notAfter time.Time // Zero until the first fetch succeeds
-
-	// refreshing is non-nil while one caller fetches a new cert for this
-	// key, and is closed when that fetch finishes.
-	refreshing chan struct{}
-}
-
 // NewCachingCertProvider returns a CachingCertProvider over inner.
 func NewCachingCertProvider(inner sign.CertificateProvider) *CachingCertProvider {
-	return &CachingCertProvider{inner: inner, certs: map[certKey]*certEntry{}}
-}
-
-// needsRefresh reports whether the cached cert is missing or nearing expiry
-// (within 30 seconds, matching SignerVerifier).
-func (e *certEntry) needsRefresh() bool {
-	return e.der == nil || time.Now().Add(30*time.Second).After(e.notAfter)
+	return &CachingCertProvider{inner: inner, certs: newCertCache[[]byte]()}
 }
 
 // GetCertificate returns a certificate for keypair, issued to the identity of
@@ -98,50 +82,9 @@ func (c *CachingCertProvider) GetCertificate(ctx context.Context, keypair sign.K
 	if key.publicKey, err = keypair.GetPublicKeyPem(); err != nil {
 		return nil, fmt.Errorf("getting public key: %w", err)
 	}
-
-	// The first caller to see a stale cert fetches a new one while the
-	// others wait on its refreshing channel. c.mu is never held across the
-	// fetch, so one identity's refresh doesn't block requests for others.
-	c.mu.Lock()
-	for {
-		// Look the entry up on every pass: a failed refresh leaves an empty
-		// entry that another caller may prune while this one waits.
-		e := c.entryLocked(key)
-		if !e.needsRefresh() {
-			der := e.der
-			c.mu.Unlock()
-			return der, nil
-		}
-
-		if e.refreshing == nil {
-			done := make(chan struct{})
-			e.refreshing = done
-			c.mu.Unlock()
-
-			der, notAfter, err := c.fetch(ctx, keypair, opts)
-
-			c.mu.Lock()
-			if err == nil {
-				e.der, e.notAfter = der, notAfter
-			}
-			e.refreshing = nil
-			close(done)
-			c.mu.Unlock()
-			return der, err
-		}
-
-		refreshing := e.refreshing
-		c.mu.Unlock()
-		waitDone := phase.Start(ctx, phase.FulcioWait)
-		select {
-		case <-refreshing:
-			waitDone()
-		case <-ctx.Done():
-			waitDone()
-			return nil, ctx.Err()
-		}
-		c.mu.Lock()
-	}
+	return c.certs.get(ctx, key, func(ctx context.Context) ([]byte, time.Time, error) {
+		return c.fetch(ctx, keypair, opts)
+	})
 }
 
 // fetch gets a new certificate from the inner provider and parses its expiry.
@@ -159,20 +102,97 @@ func (c *CachingCertProvider) fetch(ctx context.Context, keypair sign.Keypair, o
 	return der, cert.NotAfter, nil
 }
 
+// certCache caches one certificate per certKey until it nears expiry. V is
+// whatever form the caller keeps a certificate in. Concurrent requests for
+// one key coalesce onto a single fetch, without blocking requests for other
+// keys, and expired entries are pruned as the cache is used.
+type certCache[V any] struct {
+	mu      sync.Mutex // guards entries and every entry in it
+	entries map[certKey]*certEntry[V]
+}
+
+type certEntry[V any] struct {
+	cert     V
+	notAfter time.Time // Zero until the first fetch succeeds
+
+	// refreshing is non-nil while one caller fetches a new cert for this
+	// key, and is closed when that fetch finishes.
+	refreshing chan struct{}
+}
+
+func newCertCache[V any]() certCache[V] {
+	return certCache[V]{entries: map[certKey]*certEntry[V]{}}
+}
+
+// needsRefresh reports whether the cached cert is missing or nearing expiry
+// (within 30 seconds, matching gitsign's clock skew buffer).
+func (e *certEntry[V]) needsRefresh() bool {
+	return time.Now().Add(30 * time.Second).After(e.notAfter)
+}
+
+// get returns the cert cached for key, calling fetch for a new one, with its
+// expiry, when there is none or it is nearing expiry.
+func (c *certCache[V]) get(ctx context.Context, key certKey, fetch func(context.Context) (V, time.Time, error)) (V, error) {
+	// The first caller to see a stale cert fetches a new one while the
+	// others wait on its refreshing channel. c.mu is never held across the
+	// fetch, so one identity's refresh doesn't block requests for others.
+	c.mu.Lock()
+	for {
+		// Look the entry up on every pass: a failed refresh leaves an empty
+		// entry that another caller may prune while this one waits.
+		e := c.entryLocked(key)
+		if !e.needsRefresh() {
+			cert := e.cert
+			c.mu.Unlock()
+			return cert, nil
+		}
+
+		if e.refreshing == nil {
+			done := make(chan struct{})
+			e.refreshing = done
+			c.mu.Unlock()
+
+			cert, notAfter, err := fetch(ctx)
+
+			c.mu.Lock()
+			if err == nil {
+				e.cert, e.notAfter = cert, notAfter
+			}
+			e.refreshing = nil
+			close(done)
+			c.mu.Unlock()
+			return cert, err
+		}
+
+		refreshing := e.refreshing
+		c.mu.Unlock()
+		waitDone := phase.Start(ctx, phase.FulcioWait)
+		select {
+		case <-refreshing:
+			waitDone()
+		case <-ctx.Done():
+			waitDone()
+			var zero V
+			return zero, ctx.Err()
+		}
+		c.mu.Lock()
+	}
+}
+
 // entryLocked returns the cache entry for key, creating it if needed, after
 // pruning entries whose certs have expired so the cache doesn't grow without
 // bound across identities. Entries with a refresh in flight are kept.
 // Must be called with c.mu held.
-func (c *CachingCertProvider) entryLocked(key certKey) *certEntry {
-	for k, e := range c.certs {
+func (c *certCache[V]) entryLocked(key certKey) *certEntry[V] {
+	for k, e := range c.entries {
 		if e.refreshing == nil && e.needsRefresh() {
-			delete(c.certs, k)
+			delete(c.entries, k)
 		}
 	}
-	e, ok := c.certs[key]
+	e, ok := c.entries[key]
 	if !ok {
-		e = &certEntry{}
-		c.certs[key] = e
+		e = &certEntry[V]{}
+		c.entries[key] = e
 	}
 	return e
 }

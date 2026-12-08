@@ -39,7 +39,9 @@ func (subjectOIDCProvider) Provide(ctx context.Context, _ string) (string, error
 	if err != nil {
 		return "", err
 	}
-	return "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".sig", nil
+	// The header names an algorithm so the legacy signer's token parser
+	// accepts it; nothing here checks the signature.
+	return "eyJhbGciOiJIUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(claims) + ".sig", nil
 }
 
 // subjectFulcio issues self-signed certs naming the token's subject.

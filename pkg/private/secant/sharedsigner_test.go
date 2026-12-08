@@ -15,6 +15,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +28,7 @@ import (
 	ctx509 "github.com/google/certificate-transparency-go/x509"
 	ctx509util "github.com/google/certificate-transparency-go/x509util"
 	"github.com/sigstore/cosign/v3/pkg/oci/static"
+	"github.com/sigstore/fulcio/pkg/api"
 	sgbundle "github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
@@ -112,6 +115,30 @@ func (f *testFulcio) chainPEM() string {
 }
 
 func (f *testFulcio) GetCertificate(_ context.Context, keypair sign.Keypair, opts *sign.CertificateProviderOptions) ([]byte, error) {
+	return f.issue(keypair.GetPublicKey(), opts.IDToken)
+}
+
+// legacy returns f behind the legacy Fulcio API, as fulcio.NewSigner uses it.
+func (f *testFulcio) legacy() api.LegacyClient { return legacyTestFulcio{f} }
+
+// ctLogPubKeyFile writes f's CT log public key where cosign.GetCTLogPubs
+// reads it from, for the rest of t.
+func (f *testFulcio) ctLogPubKeyFile(t *testing.T) {
+	t.Helper()
+	pem, err := cryptoutils.MarshalPublicKeyToPEM(&f.ctKey.PublicKey)
+	if err != nil {
+		t.Fatalf("marshaling CT log key: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "ctfe.pub")
+	if err := os.WriteFile(path, pem, 0o600); err != nil {
+		t.Fatalf("writing CT log key: %v", err)
+	}
+	t.Setenv("SIGSTORE_CT_LOG_PUBLIC_KEY_FILE", path)
+}
+
+// issue issues a cert for pub named for idToken's subject, with an embedded
+// SCT unless omitSCT is set.
+func (f *testFulcio) issue(pub crypto.PublicKey, idToken string) ([]byte, error) {
 	f.mu.Lock()
 	f.fetches++
 	f.mu.Unlock()
@@ -119,7 +146,7 @@ func (f *testFulcio) GetCertificate(_ context.Context, keypair sign.Keypair, opt
 	var claims struct {
 		Subject string `json:"sub"`
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(opts.IDToken, ".")[1])
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(idToken, ".")[1])
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +163,6 @@ func (f *testFulcio) GetCertificate(_ context.Context, keypair sign.Keypair, opt
 		KeyUsage:       x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:    []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
 	}
-	pub := keypair.GetPublicKey()
 	if f.otherKey {
 		pub = &mustKey(f.t).PublicKey
 	}
@@ -190,6 +216,27 @@ func (f *testFulcio) GetCertificate(_ context.Context, keypair sign.Keypair, opt
 	}
 	tmpl.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier(ctx509.OIDExtensionCTSCT), Value: ext}}
 	return x509.CreateCertificate(rand.Reader, tmpl, f.inter, pub, f.interKey)
+}
+
+// legacyTestFulcio serves testFulcio's certs over the legacy Fulcio API: the
+// leaf PEM with its chain PEM, and no detached SCT since the leaf embeds one.
+type legacyTestFulcio struct{ f *testFulcio }
+
+func (l legacyTestFulcio) SigningCert(cr api.CertificateRequest, token string) (*api.CertificateResponse, error) {
+	pub, err := cryptoutils.UnmarshalPEMToPublicKey(cr.PublicKey.Content)
+	if err != nil {
+		return nil, err
+	}
+	der, err := l.f.issue(pub, token)
+	if err != nil {
+		return nil, err
+	}
+	certPEM := cryptoutils.PEMEncode(cryptoutils.CertificatePEMType, der)
+	return &api.CertificateResponse{CertPEM: certPEM, ChainPEM: []byte(l.f.chainPEM())}, nil
+}
+
+func (l legacyTestFulcio) RootCert() (*api.RootResponse, error) {
+	return &api.RootResponse{ChainPEM: []byte(l.f.chainPEM())}, nil
 }
 
 func mustKey(t *testing.T) *ecdsa.PrivateKey {
