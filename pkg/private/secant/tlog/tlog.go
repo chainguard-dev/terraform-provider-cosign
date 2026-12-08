@@ -76,7 +76,8 @@ const createLogEntryMaxAttempts = 5
 var createLogEntryInitialBackoff = 500 * time.Millisecond
 
 func Upload(ctx context.Context, rekorClient *client.Rekor, pe models.ProposedEntry) (*models.LogEntryAnon, error) {
-	defer phase.Start(ctx, phase.RekorV1)()
+	ctx, done := phase.StartSpan(ctx, phase.RekorV1)
+	defer done()
 	params := entries.NewCreateLogEntryParams()
 	params.SetProposedEntry(pe)
 	resp, err := createLogEntryWithRetry(ctx, func() (*entries.CreateLogEntryCreated, error) {
