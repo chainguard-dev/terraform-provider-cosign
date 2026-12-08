@@ -164,6 +164,14 @@ func TestNewStatements(t *testing.T) {
 		sigments:   sigments(sbom2, prov),
 		conflict:   SkipSame,
 		want:       0,
+	}, {
+		// An existing attestation of the same predicate type that was never
+		// logged to Rekor has no bundle to compare. SkipSame bails out with
+		// an error rather than dereferencing it.
+		statements: []*types.Statement{sbom},
+		sigments:   []*sigment{{statement: sbom, noBundle: true}},
+		conflict:   SkipSame,
+		err:        true,
 	}} {
 		t.Run(fmt.Sprintf("newStatements[%d]", i), func(t *testing.T) {
 			statements, err := newStatements(tc.statements, tc.sigments, tc.conflict)
@@ -184,15 +192,17 @@ func TestNewStatements(t *testing.T) {
 func sigments(stmts ...*types.Statement) []*sigment {
 	result := []*sigment{}
 	for _, s := range stmts {
-		result = append(result, &sigment{s})
+		result = append(result, &sigment{statement: s})
 	}
 
 	return result
 }
 
-// Turns a statement into an oci.Signature.
+// Turns a statement into an oci.Signature. With noBundle set it stands in
+// for a signature whose layer carries no Rekor bundle.
 type sigment struct {
 	statement *types.Statement
+	noBundle  bool
 }
 
 func (s *sigment) Annotations() (map[string]string, error) {
@@ -210,6 +220,9 @@ func (s *sigment) Payload() ([]byte, error) {
 }
 
 func (s *sigment) Bundle() (*bundle.RekorBundle, error) {
+	if s.noBundle {
+		return nil, nil
+	}
 	return &bundle.RekorBundle{
 		SignedEntryTimestamp: []byte("unused"),
 		Payload: bundle.RekorPayload{
