@@ -45,6 +45,11 @@ type OIDCProvider interface {
 // apkauth does) gets a cert for each. Certs are cached per identity (the
 // token's issuer and subject) over one keypair until they near expiry, and
 // then refreshed from Fulcio with the same key.
+//
+// The identity is read from the token without verifying it, and a cache hit
+// signs without Fulcio seeing the token. SignerVerifier therefore trusts its
+// provider to be a trusted, in-process OIDC provider, as CachingCertProvider
+// does; don't build one over tokens from untrusted callers.
 type SignerVerifier struct {
 	inner        signature.SignerVerifier
 	provider     OIDCProvider
@@ -160,7 +165,7 @@ func (sv *SignerVerifier) certChain(ctx context.Context) ([]byte, []byte, error)
 	}
 	// The cache is keyed by the token's identity so a signer whose provider
 	// returns different tokens per call never signs as one identity with
-	// another's cert. Fulcio verifies the token; this only picks the entry.
+	// another's cert.
 	key, err := tokenIdentity(idToken)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading ID token identity: %w", err)
