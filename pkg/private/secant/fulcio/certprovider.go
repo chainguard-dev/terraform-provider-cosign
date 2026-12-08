@@ -46,8 +46,7 @@ func NewCertProvider(sc *root.SigningConfig, transport http.RoundTripper) (sign.
 // token in the request) and per public key, so one CachingCertProvider is safe
 // to use for callers that sign as many identities, and to share across
 // keypairs. Concurrent requests for one identity and key coalesce onto a
-// single fetch, without blocking requests for others. SignerVerifier keys
-// its legacy Fulcio certs the same way, through the same certCache.
+// single fetch, without blocking requests for others.
 //
 // The identity is read from the token without verifying it, and a cache hit
 // returns a certificate without Fulcio seeing the token. CachingCertProvider
@@ -105,7 +104,9 @@ func (c *CachingCertProvider) fetch(ctx context.Context, keypair sign.Keypair, o
 // certCache caches one certificate per certKey until it nears expiry. V is
 // whatever form the caller keeps a certificate in. Concurrent requests for
 // one key coalesce onto a single fetch, without blocking requests for other
-// keys, and expired entries are pruned as the cache is used.
+// keys, and expired entries are pruned as the cache is used. CachingCertProvider
+// and SignerVerifier each own one, keyed by identity; only the former also
+// keys by public key.
 type certCache[V any] struct {
 	mu      sync.Mutex // guards entries and every entry in it
 	entries map[certKey]*certEntry[V]
@@ -198,8 +199,8 @@ func (c *certCache[V]) entryLocked(key certKey) *certEntry[V] {
 }
 
 // tokenIdentity returns a certKey holding the issuer and subject of a JWT,
-// read without verifying it. Fulcio verifies the token; this only picks the
-// cache entry, the same way mono's legacy apkauth signer keys its certs.
+// read without verifying it, the same way mono's legacy apkauth signer keys
+// its certs. See the SignerVerifier doc for what that asks of the provider.
 func tokenIdentity(idToken string) (certKey, error) {
 	parts := strings.Split(idToken, ".")
 	if len(parts) != 3 {
