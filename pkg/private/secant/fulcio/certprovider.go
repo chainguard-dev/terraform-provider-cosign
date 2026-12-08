@@ -199,8 +199,8 @@ func (c *certCache[V]) entryLocked(key certKey) *certEntry[V] {
 }
 
 // tokenIdentity returns a certKey holding the issuer and subject of a JWT,
-// read without verifying it. Fulcio verifies the token; this only picks the
-// cache entry, the same way mono's legacy apkauth signer keys its certs.
+// read without verifying it, the same way mono's legacy apkauth signer keys
+// its certs. See the SignerVerifier doc for what that asks of the provider.
 func tokenIdentity(idToken string) (certKey, error) {
 	parts := strings.Split(idToken, ".")
 	if len(parts) != 3 {
