@@ -29,6 +29,11 @@ type SigningConfigLoader func(context.Context) (*root.SigningConfig, error)
 // selected from the current config on each certificate request, and a change
 // of instance starts a fresh certificate cache.
 //
+// The trusted root is not reloaded here, so a rotation that brings a new
+// Fulcio CA, timestamp authority or Rekor key signs only once the trusted
+// material covers it; until then signing fails closed. The default
+// cosign.TrustedRoot refreshes from TUF every 24 hours.
+//
 // It can't be combined with WithSigningConfig.
 func WithSigningConfigLoader(load SigningConfigLoader, ttl time.Duration) BundleSignerOption {
 	return func(c *bundleSignerConfig) {
@@ -161,11 +166,37 @@ func (s *signingConfigSource) reloadLocked(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err == nil {
+		err = checkReloaded(s.sc, sc)
+	}
 	if err != nil {
-		s.nextLoad = s.now().Add(min(signingConfigRetryInterval, s.ttl))
+		// A load cut short by the caller's context says nothing about
+		// TUF, so the next caller may try again at once.
+		if ctx.Err() == nil {
+			s.nextLoad = s.now().Add(min(signingConfigRetryInterval, s.ttl))
+		}
 		return fmt.Errorf("reloading signing config: %w", err)
 	}
 	s.sc, s.loads, s.nextLoad = sc, s.loads+1, s.now().Add(s.ttl)
+	return nil
+}
+
+// checkReloaded rejects a reloaded config that drops every Fulcio, Rekor or
+// timestamp authority URL that the current one had, which would fail every
+// certificate request or silently sign without a log or timestamp.
+func checkReloaded(cur, next *root.SigningConfig) error {
+	for _, c := range []struct {
+		name      string
+		cur, next int
+	}{
+		{"fulcio", len(cur.FulcioCertificateAuthorityURLs()), len(next.FulcioCertificateAuthorityURLs())},
+		{"rekor", len(cur.RekorLogURLs()), len(next.RekorLogURLs())},
+		{"timestamp authority", len(cur.TimestampAuthorityURLs()), len(next.TimestampAuthorityURLs())},
+	} {
+		if c.cur > 0 && c.next == 0 {
+			return fmt.Errorf("reloaded signing config has no %s URLs", c.name)
+		}
+	}
 	return nil
 }
 

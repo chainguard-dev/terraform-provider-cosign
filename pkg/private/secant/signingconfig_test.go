@@ -271,6 +271,54 @@ func TestSigningConfigReloadsForCertificateRequests(t *testing.T) {
 	}
 }
 
+// TestSigningConfigRejectsEmptiedReload checks that a reload dropping every
+// URL of a service the current config has keeps the last good config.
+func TestSigningConfigRejectsEmptiedReload(t *testing.T) {
+	a := newCountedSigstore(t)
+	clock := &testClock{t: time.Now()}
+	l := &scriptedLoader{sc: a.config(t)}
+	bs := loaderSigner(t, a.fakeSigstore, l, clock)
+
+	start := time.Now().Add(-time.Hour)
+	svc := []root.Service{{URL: a.rekor.URL, MajorAPIVersion: 2, ValidityPeriodStart: start}}
+	anyOne := root.ServiceConfiguration{Selector: prototrustroot.ServiceSelector_ANY}
+	noTSA, err := root.NewSigningConfig(root.SigningConfigMediaType02,
+		[]root.Service{{URL: a.fulcio.URL, MajorAPIVersion: 1, ValidityPeriodStart: start}}, nil,
+		svc, anyOne, nil, anyOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.set(noTSA, nil)
+	clock.advance(time.Hour)
+	mustSign(t, bs)
+	if got := l.count(); got != 2 {
+		t.Errorf("loads = %d, want 2", got)
+	}
+	if got := len(bs.scSource.get(context.Background()).TimestampAuthorityURLs()); got != 1 {
+		t.Errorf("TSA URLs after a reload without them = %d, want the last good config's 1", got)
+	}
+}
+
+// TestSigningConfigCancelledReloadDoesNotBackOff checks that a reload cut
+// short by its caller's context doesn't delay the next caller's reload.
+func TestSigningConfigCancelledReloadDoesNotBackOff(t *testing.T) {
+	a := newCountedSigstore(t)
+	clock := &testClock{t: time.Now()}
+	l := &scriptedLoader{sc: a.config(t)}
+	bs := loaderSigner(t, a.fakeSigstore, l, clock)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l.set(nil, context.Canceled)
+	clock.advance(time.Hour)
+	bs.scSource.get(ctx)
+	l.set(a.config(t), nil)
+	bs.scSource.get(context.Background())
+	if got := l.count(); got != 3 {
+		t.Errorf("loads = %d, want 3 (the cancelled one did not back off)", got)
+	}
+}
+
 func TestWithSigningConfigLoaderOptions(t *testing.T) {
 	a := newCountedSigstore(t)
 	sc := a.config(t)
