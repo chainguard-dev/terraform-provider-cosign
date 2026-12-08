@@ -40,11 +40,17 @@ var (
 	intotoType = "intoto"
 )
 
-// RekorRateLimiter is used to throttle calls to Rekor when signing or
+// RekorRateLimiter is used to throttle calls to Rekor v1 when signing or
 // attesting images in order to stay within the rate limits. Defaults to a
 // 5 QPS limit. Aliased to tlog.RekorRateLimiter so the same instance governs
-// both the pre-call waits here and the retry-time waits inside tlog.Upload.
+// both the pre-call waits here and the retry-time waits inside tlog.Upload;
+// change its rate with SetLimit rather than replacing it.
 var RekorRateLimiter = tlog.RekorRateLimiter
+
+// RekorV2RateLimiter throttles BundleSigner's Rekor v2 uploads, separately
+// from RekorRateLimiter. Defaults to 10 QPS; hosts can change it with
+// SetLimit. Aliased to tlog.RekorV2RateLimiter.
+var RekorV2RateLimiter = tlog.RekorV2RateLimiter
 
 // AttestConcurrency bounds how many of one subject's Rekor uploads AttestEntity
 // keeps in flight at once. The Rekor round trip is what each statement waits

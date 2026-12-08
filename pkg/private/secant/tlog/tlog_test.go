@@ -73,11 +73,12 @@ func TestCreateLogEntryWithRetry_RetriesTransient(t *testing.T) {
 	}
 }
 
-// waitObservationCount returns how many samples rekorWaitSeconds has recorded.
+// waitObservationCount returns how many samples rekorWaitSeconds has recorded
+// for Rekor v1.
 func waitObservationCount(t *testing.T) uint64 {
 	t.Helper()
 	var m dto.Metric
-	if err := rekorWaitSeconds.Write(&m); err != nil {
+	if err := rekorWaitSeconds.WithLabelValues("v1").(prometheus.Metric).Write(&m); err != nil {
 		t.Fatalf("writing metric: %v", err)
 	}
 	return m.GetHistogram().GetSampleCount()
@@ -143,4 +144,43 @@ func shrinkRetryBackoff(t *testing.T) func() {
 	prev := createLogEntryInitialBackoff
 	createLogEntryInitialBackoff = time.Millisecond
 	return func() { createLogEntryInitialBackoff = prev }
+}
+
+// The v1 and v2 limiters have separate buckets and separate wait series, and
+// SetLimit resizes a limiter in place.
+func TestRateLimitersAreIndependent(t *testing.T) {
+	v1 := NewRateLimiter("test-v1", 1, 1)
+	v2 := NewRateLimiter("test-v2", 1, 1)
+
+	// Drain v1's only token; v2 must still have one.
+	if err := v1.Wait(t.Context()); err != nil {
+		t.Fatalf("v1 Wait: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := v2.Wait(ctx); err != nil {
+		t.Fatalf("v2 Wait after draining v1: %v", err)
+	}
+
+	// Raising v1's limit refills it fast enough to beat the timeout.
+	v1.SetLimit(1000, 10)
+	ctx, cancel = context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := v1.WaitN(ctx, 5); err != nil {
+		t.Fatalf("v1 WaitN after SetLimit: %v", err)
+	}
+
+	count := func(log string) uint64 {
+		var m dto.Metric
+		if err := rekorWaitSeconds.WithLabelValues(log).(prometheus.Metric).Write(&m); err != nil {
+			t.Fatalf("writing metric: %v", err)
+		}
+		return m.GetHistogram().GetSampleCount()
+	}
+	if got := count("test-v1"); got != 2 {
+		t.Errorf("test-v1 observations = %d, want 2", got)
+	}
+	if got := count("test-v2"); got != 1 {
+		t.Errorf("test-v2 observations = %d, want 1", got)
+	}
 }

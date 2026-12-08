@@ -73,8 +73,8 @@ func benchLatencyFromEnv(tb testing.TB) benchLatency {
 		}
 		return d
 	}
-	// The limiter defaults to what tlog.RekorRateLimiter uses.
-	qps, burst := 5.0, 50
+	// The limiter defaults to what tlog.RekorV2RateLimiter uses.
+	qps, burst := 10.0, 50
 	if v := os.Getenv("SECANT_BENCH_REKOR_QPS"); v != "" {
 		if _, err := fmt.Sscanf(v, "%g", &qps); err != nil {
 			tb.Fatalf("SECANT_BENCH_REKOR_QPS=%q: %v", v, err)
