@@ -24,19 +24,33 @@ var _ sign.CertificateProvider = (*CachingCertProvider)(nil)
 // except that it retries transient failures three times instead of once, and
 // sending requests through transport (http.DefaultTransport if nil).
 func NewCertProvider(sc *root.SigningConfig, transport http.RoundTripper) (sign.CertificateProvider, error) {
-	if len(sc.FulcioCertificateAuthorityURLs()) == 0 {
-		return nil, errors.New("no fulcio URLs provided in signing config")
-	}
-	svc, err := root.SelectService(sc.FulcioCertificateAuthorityURLs(), sign.FulcioAPIVersions, time.Now())
+	url, err := SelectURL(sc, time.Now())
 	if err != nil {
-		return nil, fmt.Errorf("selecting fulcio service: %w", err)
+		return nil, err
 	}
+	return NewCertProviderForURL(url, transport), nil
+}
+
+// SelectURL returns the URL of the Fulcio instance that sc selects at now.
+func SelectURL(sc *root.SigningConfig, now time.Time) (string, error) {
+	if len(sc.FulcioCertificateAuthorityURLs()) == 0 {
+		return "", errors.New("no fulcio URLs provided in signing config")
+	}
+	svc, err := root.SelectService(sc.FulcioCertificateAuthorityURLs(), sign.FulcioAPIVersions, now)
+	if err != nil {
+		return "", fmt.Errorf("selecting fulcio service: %w", err)
+	}
+	return svc.URL, nil
+}
+
+// NewCertProviderForURL is NewCertProvider for the Fulcio instance at url.
+func NewCertProviderForURL(url string, transport http.RoundTripper) sign.CertificateProvider {
 	return sign.NewFulcio(&sign.FulcioOptions{
-		BaseURL:   svc.URL,
+		BaseURL:   url,
 		Timeout:   30 * time.Second,
 		Retries:   3,
 		Transport: transport,
-	}), nil
+	})
 }
 
 // CachingCertProvider is a sign.CertificateProvider that caches the

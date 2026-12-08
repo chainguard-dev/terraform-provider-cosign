@@ -25,6 +25,10 @@ import (
 // accepts a Rekor transport.
 func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idToken string) ([]byte, error) {
 	now := time.Now()
+	sc := bs.signingConfig
+	if bs.scSource != nil {
+		sc = bs.scSource.get(ctx)
+	}
 	opts := sign.BundleOptions{
 		Context:                    ctx,
 		TrustedRoot:                bs.trustedMaterial,
@@ -32,8 +36,8 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 		CertificateProviderOptions: &sign.CertificateProviderOptions{IDToken: idToken},
 	}
 
-	if urls := bs.signingConfig.TimestampAuthorityURLs(); len(urls) != 0 {
-		svcs, err := root.SelectServices(urls, bs.signingConfig.TimestampAuthorityURLsConfig(), sign.TimestampAuthorityAPIVersions, now)
+	if urls := sc.TimestampAuthorityURLs(); len(urls) != 0 {
+		svcs, err := root.SelectServices(urls, sc.TimestampAuthorityURLsConfig(), sign.TimestampAuthorityAPIVersions, now)
 		if err != nil {
 			return nil, fmt.Errorf("selecting timestamp authorities: %w", err)
 		}
@@ -50,10 +54,10 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 	}
 
 	var usingRekorV2 bool
-	if urls := bs.signingConfig.RekorLogURLs(); len(urls) != 0 {
-		svcs, err := root.SelectServices(urls, bs.signingConfig.RekorLogURLsConfig(), sign.RekorAPIVersions, now)
+	if urls := sc.RekorLogURLs(); len(urls) != 0 {
+		svcs, err := root.SelectServices(urls, sc.RekorLogURLsConfig(), sign.RekorAPIVersions, now)
 		if err != nil {
-			return nil, fmt.Errorf("selecting rekor logs: %w", err)
+			return nil, fmt.Errorf("%w: %w", errSelectingRekorLogs, err)
 		}
 		for _, svc := range svcs {
 			rekorPhase := phase.RekorV1
