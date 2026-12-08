@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -73,7 +74,12 @@ func AttachHashedRekord(ctx context.Context, rekorClient *client.Rekor, sig oci.
 }
 
 // PayloadHash extracts the payload hash from the provided rekor bundle.
+// A signature that was never logged, or whose layer lacks the bundle
+// annotation, has a nil bundle; that is an error, not a panic.
 func PayloadHash(bundle *cbundle.RekorBundle) (v1.Hash, error) {
+	if bundle == nil {
+		return v1.Hash{}, errors.New("signature has no rekor bundle")
+	}
 	body, ok := bundle.Payload.Body.(string)
 	if !ok {
 		return v1.Hash{}, fmt.Errorf("bundle payload body is %T, expected string", bundle.Payload.Body)
