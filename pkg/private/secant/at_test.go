@@ -181,6 +181,9 @@ func TestNewStatements(t *testing.T) {
 				}
 				return
 			}
+			if tc.err {
+				t.Fatal("want error, got nil")
+			}
 
 			if got, want := len(statements), tc.want; got != want {
 				t.Errorf("got %d new statments, want %d", got, want)
