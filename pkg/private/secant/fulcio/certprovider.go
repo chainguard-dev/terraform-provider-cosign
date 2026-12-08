@@ -102,8 +102,8 @@ func (c *CachingCertProvider) GetCertificate(ctx context.Context, keypair sign.K
 
 // fetch gets a new certificate from the inner provider and parses its expiry.
 func (c *CachingCertProvider) fetch(ctx context.Context, keypair sign.Keypair, opts *sign.CertificateProviderOptions) ([]byte, time.Time, error) {
-	certDone := phase.Start(ctx, phase.Fulcio)
-	der, err := c.inner.GetCertificate(ctx, keypair, opts)
+	certCtx, certDone := phase.StartSpan(ctx, phase.Fulcio)
+	der, err := c.inner.GetCertificate(certCtx, keypair, opts)
 	certDone()
 	if err != nil {
 		return nil, time.Time{}, err

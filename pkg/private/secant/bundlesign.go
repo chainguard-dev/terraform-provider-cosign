@@ -243,8 +243,8 @@ func (bs *BundleSigner) signContentOnce(ctx context.Context, content sign.Conten
 	// The provider may return tokens for different identities depending on
 	// ctx, so the token is fetched per call. Providers cache their tokens,
 	// so this is cheap.
-	tokenDone := phase.Start(ctx, phase.OIDCToken)
-	idToken, err := bs.oidc.Provide(ctx, "sigstore")
+	tokenCtx, tokenDone := phase.StartSpan(ctx, phase.OIDCToken)
+	idToken, err := bs.oidc.Provide(tokenCtx, "sigstore")
 	tokenDone()
 	if err != nil {
 		return nil, fmt.Errorf("retrieving ID token: %w", err)

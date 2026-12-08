@@ -129,7 +129,8 @@ func (sv *SignerVerifier) fetchCert(ctx context.Context, idToken string) (legacy
 		return legacyCert{}, time.Time{}, fmt.Errorf("retrieving cert: %w", err)
 	}
 
-	defer phase.Start(ctx, phase.SCTVerify)()
+	ctx, sctDone := phase.StartSpan(ctx, phase.SCTVerify)
+	defer sctDone()
 
 	// Grab the PublicKeys for the CTFE, either from tuf or env.
 	pubKeys, err := cosign.GetCTLogPubs(ctx)
@@ -157,8 +158,8 @@ func (sv *SignerVerifier) certChain(ctx context.Context) ([]byte, []byte, error)
 		return sv.sharedCertChain(ctx)
 	}
 
-	tokenDone := phase.Start(ctx, phase.OIDCToken)
-	idToken, err := sv.provider.Provide(ctx, "sigstore")
+	tokenCtx, tokenDone := phase.StartSpan(ctx, phase.OIDCToken)
+	idToken, err := sv.provider.Provide(tokenCtx, "sigstore")
 	tokenDone()
 	if err != nil {
 		return nil, nil, fmt.Errorf("retrieving ID token: %w", err)

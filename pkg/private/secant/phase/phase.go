@@ -7,6 +7,15 @@
 // carries a Recorder, the observation is also added to it, which gives one
 // operation's own totals. The Terraform provider uses that to log one line per
 // resource.
+//
+// Start, StartSpan and Observe also emit an OpenTelemetry span, from the
+// tracer named "secant" on the global tracer provider, so a trace shows the
+// phases that no HTTP request covers, such as fetching the ID token or waiting
+// on the Rekor rate limiter. A span is only started when the context already
+// carries one, so phases nest in the caller's trace rather than each starting
+// a trace of its own, and a caller that doesn't trace, like the Terraform
+// provider, pays nothing for them. Transport emits no spans: each of its
+// phases is exactly one HTTP request, which a tracing transport records.
 package phase
 
 import (
@@ -19,7 +28,16 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
+
+// TracerName is the name of the tracer that phase spans come from.
+const TracerName = "secant"
+
+// AttributeKey is the span attribute that holds the phase name.
+const AttributeKey = attribute.Key("secant.phase")
 
 // The phases of a sign or attest operation.
 const (
@@ -111,8 +129,73 @@ func (r *Recorder) Fields() map[string]any {
 	return out
 }
 
-// Observe records one call of a phase that took d.
+// Observe records one call of a phase that took d and ended now. Its span is
+// backdated to start d ago.
 func Observe(ctx context.Context, name string, d time.Duration) {
+	record(ctx, name, d)
+	if !traced(ctx) {
+		return
+	}
+	end := time.Now()
+	_, span := tracer().Start(ctx, spanName(name),
+		trace.WithTimestamp(end.Add(-d)),
+		trace.WithAttributes(AttributeKey.String(name)))
+	span.End(trace.WithTimestamp(end))
+}
+
+// Start begins timing one call of a phase. Call the returned function when the
+// call ends:
+//
+//	defer phase.Start(ctx, phase.Fulcio)()
+//
+// Use StartSpan instead when the phase passes a context on to work that may
+// be traced itself.
+func Start(ctx context.Context, name string) func() {
+	if traced(ctx) {
+		_, done := StartSpan(ctx, name)
+		return done
+	}
+	start := time.Now()
+	return func() { record(ctx, name, time.Since(start)) }
+}
+
+// StartSpan is Start, and also returns a context that carries the phase's
+// span. Pass it on so that spans for the phase's own work, such as the HTTP
+// requests of a tracing transport, nest under the phase. When ctx carries no
+// span, the returned context is ctx.
+func StartSpan(ctx context.Context, name string) (context.Context, func()) {
+	start := time.Now()
+	if !traced(ctx) {
+		return ctx, func() { record(ctx, name, time.Since(start)) }
+	}
+	ctx, span := tracer().Start(ctx, spanName(name),
+		trace.WithTimestamp(start),
+		trace.WithAttributes(AttributeKey.String(name)))
+	return ctx, func() {
+		end := time.Now()
+		record(ctx, name, end.Sub(start))
+		span.End(trace.WithTimestamp(end))
+	}
+}
+
+// traced reports whether ctx carries a span for phase spans to nest under.
+func traced(ctx context.Context) bool {
+	return trace.SpanContextFromContext(ctx).IsValid()
+}
+
+// tracer is looked up on each use rather than once, so a host that sets the
+// global provider after this package loads still gets spans.
+func tracer() trace.Tracer {
+	return otel.Tracer(TracerName)
+}
+
+func spanName(phase string) string {
+	return "secant." + phase
+}
+
+// record adds one call of a phase that took d to the histogram and to the
+// context's Recorder, if any.
+func record(ctx context.Context, name string, d time.Duration) {
 	duration.WithLabelValues(name).Observe(d.Seconds())
 	r, ok := ctx.Value(recorderKey{}).(*Recorder)
 	if !ok {
@@ -124,15 +207,6 @@ func Observe(ctx context.Context, name string, d time.Duration) {
 	s.Total += d
 	r.stats[name] = s
 	r.mu.Unlock()
-}
-
-// Start begins timing one call of a phase. Call the returned function when the
-// call ends:
-//
-//	defer phase.Start(ctx, phase.Fulcio)()
-func Start(ctx context.Context, name string) func() {
-	start := time.Now()
-	return func() { Observe(ctx, name, time.Since(start)) }
 }
 
 // Transport returns a RoundTripper that records every request sent through rt
@@ -191,7 +265,9 @@ type transport struct {
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	done := Start(req.Context(), t.classify(req))
+	// No span here: a tracing transport already records the request.
+	ctx, name, start := req.Context(), t.classify(req), time.Now()
+	done := func() { record(ctx, name, time.Since(start)) }
 	resp, err := t.inner.RoundTrip(req)
 	if err != nil || resp.Body == nil || resp.Body == http.NoBody {
 		done()

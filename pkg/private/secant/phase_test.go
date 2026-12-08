@@ -12,6 +12,11 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	"github.com/sigstore/rekor/pkg/generated/client"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 // timedRemoteOptions are the registry options the provider builds: the caller's
@@ -127,4 +132,77 @@ func TestTimedTransparencyRecordsRekor(t *testing.T) {
 	stats := rec.Stats()
 	wantPhase(t, stats, phase.RekorV2, 1, delay)
 	wantPhase(t, stats, phase.RekorV1, 1, delay)
+}
+
+// TestLegacySignEmitsPhaseSpans pins that a legacy sign with a Fulcio
+// certificate traces the phases no HTTP request covers, under the caller's
+// span: the ID token, the certificate request, the SCT check and the Rekor
+// rate limiter wait, along with the Rekor upload.
+func TestLegacySignEmitsPhaseSpans(t *testing.T) {
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(noop.NewTracerProvider())
+		_ = tp.Shutdown(context.Background())
+	})
+
+	repo := setupTestRepo(t)
+	img, err := random.Image(1024, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(repo.Tag("latest"), img); err != nil {
+		t.Fatal(err)
+	}
+	h, err := img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newTestFulcio(t)
+	sv := newLegacySigner(t, f)
+	rekorClient := &client.Rekor{Entries: &slowRekorEntries{}}
+
+	ctx, root := tp.Tracer("test").Start(context.Background(), "sign")
+	ctx = context.WithValue(ctx, subjectCtxKey{}, "org-a/identity")
+	if err := Sign(ctx, SkipSame, nil, sv, rekorClient, []name.Digest{repo.Digest(h.String())}, timedRemoteOptions(ctx)); err != nil {
+		t.Fatalf("Sign() = %v", err)
+	}
+	root.End()
+
+	spans := map[string]trace.SpanContext{}
+	parents := map[string]trace.SpanID{}
+	for _, s := range sr.Ended() {
+		spans[s.Name()] = s.SpanContext()
+		parents[s.Name()] = s.Parent().SpanID()
+	}
+	for _, name := range []string{
+		"secant." + phase.OIDCToken,
+		"secant." + phase.Fulcio,
+		"secant." + phase.SCTVerify,
+		"secant." + phase.RekorRateLimitWait,
+		"secant." + phase.RekorV1,
+	} {
+		sc, ok := spans[name]
+		if !ok {
+			t.Errorf("no %s span; got %v", name, parents)
+			continue
+		}
+		if sc.TraceID() != root.SpanContext().TraceID() {
+			t.Errorf("%s is in trace %v, want the caller's %v", name, sc.TraceID(), root.SpanContext().TraceID())
+		}
+	}
+	// The ID token and the certificate request are direct children of the
+	// caller's span; the registry traffic adds no secant spans.
+	for _, name := range []string{"secant." + phase.OIDCToken, "secant." + phase.Fulcio} {
+		if got, want := parents[name], root.SpanContext().SpanID(); got != want {
+			t.Errorf("%s parent = %v, want the caller's span %v", name, got, want)
+		}
+	}
+	for _, name := range []string{phase.RegistryAuth, phase.RegistryRead, phase.RegistryWrite} {
+		if _, ok := spans["secant."+name]; ok {
+			t.Errorf("unexpected secant.%s span: registry requests are left to the caller's transport", name)
+		}
+	}
 }
