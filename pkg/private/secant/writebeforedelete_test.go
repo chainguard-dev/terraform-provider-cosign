@@ -27,23 +27,33 @@ import (
 type faultyRegistry struct {
 	recordingRegistry
 
-	mu   sync.Mutex
-	fail func(*http.Request) bool
+	mu     sync.Mutex
+	fail   func(*http.Request) bool
+	status int
 }
 
 // failing makes the registry answer every request that matches with a 403,
 // which go-containerregistry does not retry, until it is called again. nil
 // fails nothing.
 func (f *faultyRegistry) failing(match func(*http.Request) bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.fail = match
+	f.failingWith(http.StatusForbidden, match)
 }
 
-func (f *faultyRegistry) shouldFail(req *http.Request) bool {
+// failingWith is failing with the given status instead of 403.
+func (f *faultyRegistry) failingWith(status int, match func(*http.Request) bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.fail != nil && f.fail(req)
+	f.fail, f.status = match, status
+}
+
+// shouldFail returns the status to answer req with, or 0 to serve it.
+func (f *faultyRegistry) shouldFail(req *http.Request) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail != nil && f.fail(req) {
+		return f.status
+	}
+	return 0
 }
 
 func newFaultyTestRepo(t *testing.T, referrersSupport bool) (name.Repository, *faultyRegistry) {
@@ -53,8 +63,8 @@ func newFaultyTestRepo(t *testing.T, referrersSupport bool) (name.Repository, *f
 	reg := registry.New(registry.WithReferrersSupport(referrersSupport))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		f.record(req)
-		if f.shouldFail(req) {
-			http.Error(w, "injected failure", http.StatusForbidden)
+		if status := f.shouldFail(req); status != 0 {
+			http.Error(w, "injected failure", status)
 			return
 		}
 		reg.ServeHTTP(w, req)
@@ -247,8 +257,13 @@ func TestSupersedeWritesBeforeDeleting(t *testing.T) {
 				t.Run(prefix+"/delete failure keeps both and converges", func(t *testing.T) {
 					digests, reg, old := setup(t)
 					reg.failing(manifestDelete)
-					if err := p.run(t, conflict, &fakeContentSigner{t: t}, digests, true); err == nil {
-						t.Fatal("expected the delete failure to be reported")
+					err := p.run(t, conflict, &fakeContentSigner{t: t}, digests, true)
+					var retireErr *RetireError
+					if !errors.As(err, &retireErr) {
+						t.Fatalf("got error %v, want a *RetireError", err)
+					}
+					if len(retireErr.Failures) != len(digests) {
+						t.Fatalf("got %d failed deletes, want %d", len(retireErr.Failures), len(digests))
 					}
 					reg.failing(nil)
 					fresh := make([][]byte, len(digests))
