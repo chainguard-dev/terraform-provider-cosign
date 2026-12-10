@@ -78,7 +78,11 @@ func TestCreateLogEntryWithRetry_RetriesTransient(t *testing.T) {
 func waitObservationCount(t *testing.T) uint64 {
 	t.Helper()
 	var m dto.Metric
-	if err := rekorWaitSeconds.WithLabelValues("v1").(prometheus.Metric).Write(&m); err != nil {
+	metric, ok := rekorWaitSeconds.WithLabelValues("v1").(prometheus.Metric)
+	if !ok {
+		t.Fatal("rekorWaitSeconds observer is not a prometheus.Metric")
+	}
+	if err := metric.Write(&m); err != nil {
 		t.Fatalf("writing metric: %v", err)
 	}
 	return m.GetHistogram().GetSampleCount()
@@ -172,7 +176,11 @@ func TestRateLimitersAreIndependent(t *testing.T) {
 
 	count := func(log string) uint64 {
 		var m dto.Metric
-		if err := rekorWaitSeconds.WithLabelValues(log).(prometheus.Metric).Write(&m); err != nil {
+		metric, ok := rekorWaitSeconds.WithLabelValues(log).(prometheus.Metric)
+		if !ok {
+			t.Fatal("rekorWaitSeconds observer is not a prometheus.Metric")
+		}
+		if err := metric.Write(&m); err != nil {
 			t.Fatalf("writing metric: %v", err)
 		}
 		return m.GetHistogram().GetSampleCount()
