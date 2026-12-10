@@ -99,9 +99,11 @@ const createLogEntryMaxAttempts = 5
 // Exposed as a var so tests can shrink the delay.
 var createLogEntryInitialBackoff = 500 * time.Millisecond
 
-func Upload(ctx context.Context, rekorClient *client.Rekor, pe models.ProposedEntry) (*models.LogEntryAnon, error) {
+func Upload(ctx context.Context, rekorClient *client.Rekor, pe models.ProposedEntry) (_ *models.LogEntryAnon, err error) {
 	ctx, done := phase.StartSpan(ctx, phase.RekorV1)
-	defer done()
+	// A conflict recovered from the existing entry returns nil, so its span
+	// stays unset.
+	defer func() { done(err) }()
 	params := entries.NewCreateLogEntryParams()
 	params.SetProposedEntry(pe)
 	resp, err := createLogEntryWithRetry(ctx, func() (*entries.CreateLogEntryCreated, error) {

@@ -75,7 +75,7 @@ func NewSharedSigner(provider OIDCProvider, keypair sign.Keypair, certs sign.Cer
 func (sv *SignerVerifier) sharedCertChain(ctx context.Context) ([]byte, []byte, error) {
 	tokenCtx, tokenDone := phase.StartSpan(ctx, phase.OIDCToken)
 	idToken, err := sv.provider.Provide(tokenCtx, "sigstore")
-	tokenDone()
+	tokenDone(err)
 	if err != nil {
 		return nil, nil, fmt.Errorf("retrieving ID token: %w", err)
 	}

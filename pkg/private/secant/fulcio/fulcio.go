@@ -93,7 +93,7 @@ func NewSigner(provider OIDCProvider, fulcioClient api.LegacyClient) (*SignerVer
 
 // fetchCert requests a cert for the signing key as the identity of idToken
 // from Fulcio, verifies its SCT, and returns it with its expiry.
-func (sv *SignerVerifier) fetchCert(ctx context.Context, idToken string) (legacyCert, time.Time, error) {
+func (sv *SignerVerifier) fetchCert(ctx context.Context, idToken string) (_ legacyCert, _ time.Time, err error) {
 	flow := &oauthflow.StaticTokenGetter{RawToken: idToken}
 	tok, err := flow.GetIDToken(nil, oauth2.Config{})
 	if err != nil {
@@ -124,13 +124,13 @@ func (sv *SignerVerifier) fetchCert(ctx context.Context, idToken string) (legacy
 
 	certDone := phase.Start(ctx, phase.Fulcio)
 	resp, err := sv.fulcioClient.SigningCert(cr, tok.RawString)
-	certDone()
+	certDone(err)
 	if err != nil {
 		return legacyCert{}, time.Time{}, fmt.Errorf("retrieving cert: %w", err)
 	}
 
 	ctx, sctDone := phase.StartSpan(ctx, phase.SCTVerify)
-	defer sctDone()
+	defer func() { sctDone(err) }()
 
 	// Grab the PublicKeys for the CTFE, either from tuf or env.
 	pubKeys, err := cosign.GetCTLogPubs(ctx)
@@ -160,7 +160,7 @@ func (sv *SignerVerifier) certChain(ctx context.Context) ([]byte, []byte, error)
 
 	tokenCtx, tokenDone := phase.StartSpan(ctx, phase.OIDCToken)
 	idToken, err := sv.provider.Provide(tokenCtx, "sigstore")
-	tokenDone()
+	tokenDone(err)
 	if err != nil {
 		return nil, nil, fmt.Errorf("retrieving ID token: %w", err)
 	}

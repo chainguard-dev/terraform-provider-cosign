@@ -245,7 +245,7 @@ func (bs *BundleSigner) signContentOnce(ctx context.Context, content sign.Conten
 	// so this is cheap.
 	tokenCtx, tokenDone := phase.StartSpan(ctx, phase.OIDCToken)
 	idToken, err := bs.oidc.Provide(tokenCtx, "sigstore")
-	tokenDone()
+	tokenDone(err)
 	if err != nil {
 		return nil, fmt.Errorf("retrieving ID token: %w", err)
 	}

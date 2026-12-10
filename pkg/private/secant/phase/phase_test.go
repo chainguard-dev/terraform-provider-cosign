@@ -55,14 +55,14 @@ func TestRecorderAddsUpPhases(t *testing.T) {
 func TestObserveWithoutRecorder(t *testing.T) {
 	// Must not panic: most callers of secant never attach a Recorder.
 	Observe(context.Background(), Fulcio, time.Millisecond)
-	Start(context.Background(), RekorV2)()
+	Start(context.Background(), RekorV2)(nil)
 }
 
 func TestStartMeasuresElapsedTime(t *testing.T) {
 	ctx, rec := NewContext(context.Background())
 	done := Start(ctx, Timestamp)
 	time.Sleep(15 * time.Millisecond)
-	done()
+	done(nil)
 	got := rec.Stats()[Timestamp]
 	if got.Calls != 1 || got.Total < 15*time.Millisecond {
 		t.Errorf("timestamp = %+v, want 1 call of at least 15ms", got)
