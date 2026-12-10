@@ -371,10 +371,13 @@ func SignBundle(ctx context.Context, conflict string, annotations map[string]any
 func signBundle(ctx context.Context, conflict string, annotations map[string]any, signer contentSigner, imgs []name.Digest, ropt []remote.Option) error {
 	opts := []ociremote.Option{ociremote.WithRemoteOptions(ropt...)}
 
+	// A failed delete stops nothing: it is collected, and the walk goes on to
+	// the remaining entities and images. Any other failure stops the call.
+	var retired []error
 	for _, ref := range imgs {
 		se, err := ociremote.SignedEntity(ref, opts...)
 		if err != nil {
-			return fmt.Errorf("accessing entity: %w", err)
+			return mergeErrors(append(retired, fmt.Errorf("accessing entity: %w", err))...)
 		}
 
 		if err := walk.SignedEntity(ctx, se, func(ctx context.Context, se oci.SignedEntity) error {
@@ -389,13 +392,18 @@ func signBundle(ctx context.Context, conflict string, annotations map[string]any
 			if err != nil {
 				return fmt.Errorf("describing entity: %w", err)
 			}
-			return signBundleDigest(ctx, conflict, annotations, signer, ref.Context().Digest(subjectDesc.Digest.String()), *subjectDesc, ropt, opts)
+			err = signBundleDigest(ctx, conflict, annotations, signer, ref.Context().Digest(subjectDesc.Digest.String()), *subjectDesc, ropt, opts)
+			if isRetireError(err) {
+				retired = append(retired, err)
+				return nil
+			}
+			return err
 		}); err != nil {
-			return fmt.Errorf("recursively signing: %w", err)
+			return mergeErrors(append(retired, fmt.Errorf("recursively signing: %w", err))...)
 		}
 	}
 
-	return nil
+	return mergeErrors(retired...)
 }
 
 // SignBundleDigest signs exactly the given digest with a sign-predicate
@@ -534,24 +542,30 @@ func signBundleStatement(ctx context.Context, conflict string, annotations map[s
 		}
 	}
 
-	var writes errgroup.Group
+	// Every subject's write runs whatever happens to the others, and each
+	// subject's outcome is kept, so that a write failure on one subject is
+	// never reported as another's failed delete.
+	var writes sync.WaitGroup
+	errs := make([]error, len(subjects))
 	for i, s := range subjects {
 		if !write[i] && len(superseded[i]) == 0 {
 			continue
 		}
-		writes.Go(func() error {
+		writes.Go(func() {
 			var written *v1.Hash
 			if write[i] {
 				h, err := writeBundleReferrer(s.Digest, bundleBytes, ctypes.CosignSignPredicateType, &s.Descriptor, false, ropt)
 				if err != nil {
-					return fmt.Errorf("writing sign bundle for %q: %w", s.Digest.String(), err)
+					errs[i] = fmt.Errorf("writing sign bundle for %q: %w", s.Digest.String(), err)
+					return
 				}
 				written = &h
 			}
-			return retireSuperseded(s.Digest, superseded[i], written, ropt)
+			errs[i] = retireSuperseded(s.Digest, superseded[i], written, ropt)
 		})
 	}
-	return writes.Wait()
+	writes.Wait()
+	return mergeErrors(errs...)
 }
 
 // describeSignSubjects names the subjects of a sign operation for an error.
@@ -625,19 +639,29 @@ func attestBundle(ctx context.Context, conflict string, statements []*types.Stat
 
 	shared := newSharedSigner(signer, attestConcurrencyLimit())
 	identity := lazyIdentity(ctx, signer)
+	// A subject whose only failures are deletes returns nil to the group, so it
+	// neither cancels the others nor keeps queued subjects from starting. Its
+	// failed deletes are kept and reported once the group is done.
+	retired := make([]error, len(subjects))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(attestConcurrencyLimit())
-	for _, key := range subjects {
+	for i, key := range subjects {
 		g.Go(func() error {
 			// Subjects queued behind the limit do not start once another has
 			// failed or the call is cancelled.
 			if err := gctx.Err(); err != nil {
 				return err
 			}
-			return attestBundleSubject(gctx, conflict, groups[key], shared, identity, ropt, ociOpts)
+			err := attestBundleSubject(gctx, conflict, groups[key], shared, identity, ropt, ociOpts)
+			if isRetireError(err) {
+				retired[i] = err
+				return nil
+			}
+			return err
 		})
 	}
-	return g.Wait()
+	err := g.Wait()
+	return mergeErrors(append([]error{err}, retired...)...)
 }
 
 // sharedSigner signs each distinct payload once for all the subjects of one
@@ -825,21 +849,28 @@ func attestBundleSubject(ctx context.Context, conflict string, statements []*typ
 
 	// Write one at a time, each followed by the deletion of what it
 	// supersedes: each write and each prune may rewrite the subject's
-	// fallback index.
+	// fallback index. A failed delete does not stop the later statements; a
+	// failed write or prune does.
+	var retired []error
 	for i, stmt := range statements {
 		var written *v1.Hash
 		if write[i] {
 			h, err := writeBundleReferrer(stmt.Digest, bundles[i], predicateTypes[i], stmt.SubjectDescriptor, stmt.Synthetic, ropt)
 			if err != nil {
-				return fmt.Errorf("writing attestation bundle for %q: %w", stmt.Digest.String(), err)
+				return mergeErrors(append(retired, fmt.Errorf("writing attestation bundle for %q: %w", stmt.Digest.String(), err))...)
 			}
 			written = &h
 		}
-		if err := retireSuperseded(subject, superseded[i], written, ropt); err != nil {
-			return err
+		err := retireSuperseded(subject, superseded[i], written, ropt)
+		if isRetireError(err) {
+			retired = append(retired, err)
+			continue
+		}
+		if err != nil {
+			return mergeErrors(append(retired, err)...)
 		}
 	}
-	return nil
+	return mergeErrors(retired...)
 }
 
 // resolveBundleConflict applies the conflict policy to a pending bundle write.
@@ -932,16 +963,21 @@ func supersedeBundleReferrers(digest name.Digest, newPayload []byte, conflict st
 // only after their write succeeded, so until then the subject keeps its
 // previous bundle. If a delete fails, both bundles stay listed and the next
 // SKIPSAME or REPLACE run deletes the leftover.
+//
+// Failed deletes come back as a bare *RetireError, which callers collect and
+// carry on past. A failed prune is an ordinary error: it stops the subject's
+// later writes, since the next one would re-PUT an index naming a deleted
+// manifest.
 func retireSuperseded(digest name.Digest, superseded []v1.Descriptor, written *v1.Hash, ropt []remote.Option) error {
 	deleted := make([]v1.Hash, 0, len(superseded))
-	var errs []error
+	var failures []RetireFailure
 	for _, m := range superseded {
 		if written != nil && m.Digest == *written {
 			continue
 		}
 		ref := digest.Digest(m.Digest.String())
 		if err := remote.Delete(ref, ropt...); err != nil && !isReferrerNotFound(err) {
-			errs = append(errs, fmt.Errorf("deleting superseded referrer %s of %q: %w", m.Digest, digest.String(), err))
+			failures = append(failures, newRetireFailure(digest, m.Digest, err))
 			continue
 		}
 		// A NOT_FOUND delete means a stale referrers-index entry whose manifest
@@ -960,10 +996,14 @@ func retireSuperseded(digest name.Digest, superseded []v1.Descriptor, written *v
 	// manifest, which a registry that validates index members rejects with
 	// MANIFEST_UNKNOWN. Prune what was deleted, even when another delete
 	// failed, so the next write commits a consistent index.
+	var errs []error
+	if len(failures) > 0 {
+		errs = append(errs, &RetireError{Failures: failures})
+	}
 	if err := pruneFallbackReferrers(digest, deleted, ropt); err != nil {
 		errs = append(errs, fmt.Errorf("pruning fallback referrers for %q: %w", digest.String(), err))
 	}
-	return errors.Join(errs...)
+	return mergeErrors(errs...)
 }
 
 // statementCovers reports whether an existing statement already says about
