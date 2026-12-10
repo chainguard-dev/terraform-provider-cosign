@@ -79,10 +79,13 @@ func (r *RateLimiter) SetLimit(qps float64, burst int) {
 	r.limiter.SetBurst(burst)
 }
 
+// Wait blocks until one token is available or ctx is done.
 func (r *RateLimiter) Wait(ctx context.Context) error {
 	return r.WaitN(ctx, 1)
 }
 
+// WaitN blocks until n tokens are available or ctx is done, and records how
+// long it waited.
 func (r *RateLimiter) WaitN(ctx context.Context, n int) error {
 	start := time.Now()
 	err := r.limiter.WaitN(ctx, n)
