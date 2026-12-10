@@ -22,7 +22,9 @@ import (
 // alone.
 //
 // The interleaving is forced: each writer's referrer manifest PUT is held
-// until both writers' referrers listings have been served.
+// until both writers' referrers listings have been served, and without the
+// native Referrers API each writer's delete of X is held until both have
+// written the fallback index.
 func TestConcurrentSkipSameWritersConverge(t *testing.T) {
 	ctx := context.Background()
 
@@ -79,39 +81,53 @@ func TestConcurrentSkipSameWritersConverge(t *testing.T) {
 				}
 				return strings.Contains(req.URL.Path, "/manifests/sha256-")
 			}
+			// Without the native Referrers API each write then re-PUTs the
+			// fallback index, listing X from that writer's stale read. The
+			// registry rejects an index naming a deleted manifest, so X's
+			// delete is held until both writers' index PUTs have been served.
+			// A writer PUTs the fallback tag again only to prune, after its
+			// delete, so the first such PUT is its write's.
+			indexPut := func(req *http.Request) bool {
+				return !referrersSupport && req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/manifests/sha256-")
+			}
 
+			listed, indexed := newWriterBarrier(writers), newWriterBarrier(writers)
+			if referrersSupport {
+				indexed.release()
+			}
 			var (
 				mu       sync.Mutex
-				listed   = map[string]bool{}
-				bothDone = make(chan struct{})
-				timedOut bool
+				timedOut []string
 			)
+			hold := func(b *writerBarrier, what string) {
+				select {
+				case <-b.done:
+				case <-time.After(30 * time.Second):
+					mu.Lock()
+					timedOut = append(timedOut, what)
+					mu.Unlock()
+				}
+			}
 			reg.hooking(
 				func(req *http.Request) {
-					if writerOf(req) == "" || !referrerManifestPut(req) {
+					if writerOf(req) == "" {
 						return
 					}
-					select {
-					case <-bothDone:
-					case <-time.After(30 * time.Second):
-						mu.Lock()
-						timedOut = true
-						mu.Unlock()
+					switch {
+					case referrerManifestPut(req):
+						hold(listed, "listings")
+					case manifestDelete(req):
+						hold(indexed, "fallback index writes")
 					}
 				},
 				func(req *http.Request) {
 					w := writerOf(req)
-					if w == "" || !listing(req) {
-						return
-					}
-					mu.Lock()
-					defer mu.Unlock()
-					if listed[w] {
-						return
-					}
-					listed[w] = true
-					if len(listed) == len(writers) {
-						close(bothDone)
+					switch {
+					case w == "":
+					case listing(req):
+						listed.arrive(w)
+					case indexPut(req):
+						indexed.arrive(w)
 					}
 				},
 			)
@@ -128,14 +144,16 @@ func TestConcurrentSkipSameWritersConverge(t *testing.T) {
 			reg.hooking(nil, nil)
 
 			mu.Lock()
-			if timedOut {
-				t.Fatalf("the gate timed out before both writers listed (listed: %v)", listed)
+			if len(timedOut) != 0 {
+				t.Fatalf("the gate timed out waiting for both writers' %v", timedOut)
 			}
 			mu.Unlock()
-			select {
-			case <-bothDone:
-			default:
-				t.Fatal("the writers did not both list before writing")
+			for _, b := range []*writerBarrier{listed, indexed} {
+				select {
+				case <-b.done:
+				default:
+					t.Fatal("the writers did not both list and write before either deleted X")
+				}
 			}
 			for i, err := range errs {
 				if err != nil {
@@ -182,5 +200,43 @@ func TestConcurrentSkipSameWritersConverge(t *testing.T) {
 				t.Errorf("converging run signed %d times, want %d (Y1 listed: %v)", signer.calls, wantCalls, y1Listed)
 			}
 		})
+	}
+}
+
+// writerBarrier is released once every writer has arrived.
+type writerBarrier struct {
+	mu      sync.Mutex
+	waiting map[string]bool
+	done    chan struct{}
+}
+
+func newWriterBarrier(writers []string) *writerBarrier {
+	b := &writerBarrier{waiting: map[string]bool{}, done: make(chan struct{})}
+	for _, w := range writers {
+		b.waiting[w] = true
+	}
+	return b
+}
+
+// arrive records w. Arriving again, or after the release, does nothing.
+func (b *writerBarrier) arrive(w string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.waiting[w] {
+		return
+	}
+	delete(b.waiting, w)
+	if len(b.waiting) == 0 {
+		close(b.done)
+	}
+}
+
+// release lets everyone through without waiting for the writers.
+func (b *writerBarrier) release() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.waiting) != 0 {
+		b.waiting = nil
+		close(b.done)
 	}
 }
