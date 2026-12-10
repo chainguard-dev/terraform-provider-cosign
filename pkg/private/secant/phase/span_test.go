@@ -2,6 +2,7 @@ package phase
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -53,7 +55,7 @@ func TestStartEmitsSpanUnderCaller(t *testing.T) {
 
 	done := Start(ctx, FulcioWait)
 	time.Sleep(10 * time.Millisecond)
-	done()
+	done(nil)
 
 	s := spanNamed(t, sr, "secant.fulcio_wait")
 	if got, want := s.Parent().SpanID(), root.SpanContext().SpanID(); got != want {
@@ -83,7 +85,7 @@ func TestStartSpanNestsWork(t *testing.T) {
 	phaseCtx, done := StartSpan(ctx, OIDCToken)
 	_, child := otel.Tracer("test").Start(phaseCtx, "token exchange")
 	child.End()
-	done()
+	done(nil)
 
 	parent := spanNamed(t, sr, "secant.oidc_token")
 	if got, want := spanNamed(t, sr, "token exchange").Parent().SpanID(), parent.SpanContext().SpanID(); got != want {
@@ -92,6 +94,63 @@ func TestStartSpanNestsWork(t *testing.T) {
 	// The returned context still carries the caller's Recorder.
 	if got := rec.Stats()[OIDCToken].Calls; got != 1 {
 		t.Errorf("oidc_token calls = %d, want 1", got)
+	}
+}
+
+// TestDoneSetsErrorStatus pins that a phase ended with an error records it on
+// its span and sets the span's status to Error, and that one ended with nil
+// leaves the status unset.
+func TestDoneSetsErrorStatus(t *testing.T) {
+	failure := errors.New("fulcio said no")
+	for _, tc := range []struct {
+		name  string
+		start func(context.Context, string) func(error)
+	}{
+		{"Start", Start},
+		{"StartSpan", func(ctx context.Context, name string) func(error) {
+			_, done := StartSpan(ctx, name)
+			return done
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _, sr := recordSpans(t)
+			ctx, rec := NewContext(ctx)
+
+			tc.start(ctx, Fulcio)(failure)
+			tc.start(ctx, OIDCToken)(nil)
+
+			failed := spanNamed(t, sr, "secant.fulcio")
+			if got := failed.Status(); got.Code != codes.Error || got.Description != failure.Error() {
+				t.Errorf("failed phase status = %+v, want Error %q", got, failure)
+			}
+			var recorded string
+			for _, ev := range failed.Events() {
+				if ev.Name != "exception" {
+					continue
+				}
+				for _, kv := range ev.Attributes {
+					if kv.Key == "exception.message" {
+						recorded = kv.Value.AsString()
+					}
+				}
+			}
+			if recorded != failure.Error() {
+				t.Errorf("failed phase exception.message = %q, want %q", recorded, failure)
+			}
+
+			ok := spanNamed(t, sr, "secant.oidc_token")
+			if got := ok.Status().Code; got != codes.Unset {
+				t.Errorf("successful phase status = %v, want Unset", got)
+			}
+			if got := len(ok.Events()); got != 0 {
+				t.Errorf("successful phase has %d events, want none", got)
+			}
+
+			// The error doesn't change what the Recorder counts.
+			if got := rec.Stats()[Fulcio].Calls; got != 1 {
+				t.Errorf("fulcio calls = %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -149,9 +208,9 @@ func TestUntracedContextEmitsNoSpans(t *testing.T) {
 	_, _, sr := recordSpans(t)
 	ctx, rec := NewContext(context.Background())
 
-	Start(ctx, Fulcio)()
+	Start(ctx, Fulcio)(nil)
 	got, done := StartSpan(ctx, OIDCToken)
-	done()
+	done(nil)
 	Observe(ctx, RekorRateLimitWait, time.Millisecond)
 
 	if got != ctx {
@@ -171,6 +230,6 @@ func BenchmarkStartNoProvider(b *testing.B) {
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
-		Start(ctx, Fulcio)()
+		Start(ctx, Fulcio)(nil)
 	}
 }

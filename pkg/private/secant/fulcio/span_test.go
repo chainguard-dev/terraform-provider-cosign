@@ -2,11 +2,13 @@ package fulcio
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -77,5 +79,51 @@ func TestCachingCertProviderEmitsSpans(t *testing.T) {
 	}
 	if got, want := wait.Parent().SpanID(), waitRoot.SpanContext().SpanID(); got != want {
 		t.Errorf("secant.fulcio_wait parent = %v, want the waiting caller's span %v", got, want)
+	}
+}
+
+// TestCachingCertProviderFailedFetchSpan pins that a failed Fulcio fetch ends
+// its secant.fulcio span with error status and the error recorded.
+func TestCachingCertProviderFailedFetchSpan(t *testing.T) {
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(noop.NewTracerProvider())
+		_ = tp.Shutdown(context.Background())
+	})
+
+	f := newFakeFulcio(t)
+	f.fail[orgA] = errors.New("fulcio unavailable")
+	c := NewCachingCertProvider(f)
+	opts := &sign.CertificateProviderOptions{IDToken: testJWT(t, orgA)}
+
+	ctx, root := tp.Tracer("test").Start(context.Background(), "caller")
+	_, err := c.GetCertificate(ctx, newKeypair(t), opts)
+	root.End()
+	if err == nil {
+		t.Fatal("expected the Fulcio error")
+	}
+
+	var fetch sdktrace.ReadOnlySpan
+	for _, s := range sr.Ended() {
+		if s.Name() == "secant.fulcio" {
+			fetch = s
+		}
+	}
+	if fetch == nil {
+		t.Fatal("no secant.fulcio span")
+	}
+	if got := fetch.Status(); got.Code != codes.Error || got.Description != "fulcio unavailable" {
+		t.Errorf("secant.fulcio status = %+v, want Error %q", got, "fulcio unavailable")
+	}
+	var exceptions int
+	for _, ev := range fetch.Events() {
+		if ev.Name == "exception" {
+			exceptions++
+		}
+	}
+	if exceptions != 1 {
+		t.Errorf("secant.fulcio has %d exception events, want 1", exceptions)
 	}
 }

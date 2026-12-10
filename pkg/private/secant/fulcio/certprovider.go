@@ -104,7 +104,7 @@ func (c *CachingCertProvider) GetCertificate(ctx context.Context, keypair sign.K
 func (c *CachingCertProvider) fetch(ctx context.Context, keypair sign.Keypair, opts *sign.CertificateProviderOptions) ([]byte, time.Time, error) {
 	certCtx, certDone := phase.StartSpan(ctx, phase.Fulcio)
 	der, err := c.inner.GetCertificate(certCtx, keypair, opts)
-	certDone()
+	certDone(err)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -184,9 +184,9 @@ func (c *certCache[V]) get(ctx context.Context, key certKey, fetch func(context.
 		waitDone := phase.Start(ctx, phase.FulcioWait)
 		select {
 		case <-refreshing:
-			waitDone()
+			waitDone(nil)
 		case <-ctx.Done():
-			waitDone()
+			waitDone(nil)
 			var zero V
 			return zero, ctx.Err()
 		}

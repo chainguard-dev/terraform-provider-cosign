@@ -98,6 +98,7 @@ type timedTransparency struct {
 
 func (t *timedTransparency) GetTransparencyLogEntry(ctx context.Context, keyOrCertPEM []byte, b *protobundle.Bundle) error {
 	ctx, done := phase.StartSpan(ctx, t.phase)
-	defer done()
-	return t.inner.GetTransparencyLogEntry(ctx, keyOrCertPEM, b)
+	err := t.inner.GetTransparencyLogEntry(ctx, keyOrCertPEM, b)
+	done(err)
+	return err
 }

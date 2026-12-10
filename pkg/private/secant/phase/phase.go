@@ -11,10 +11,12 @@
 // Start, StartSpan and Observe also emit an OpenTelemetry span, from the
 // tracer named "secant" on the global tracer provider, so a trace shows the
 // phases that no HTTP request covers, such as fetching the ID token or waiting
-// on the Rekor rate limiter. A span is only started when the context already
-// carries one, so phases nest in the caller's trace rather than each starting
-// a trace of its own, and a caller that doesn't trace, like the Terraform
-// provider, pays nothing for them. Transport emits no spans: each of its
+// on the Rekor rate limiter. A phase timed by Start or StartSpan that ends
+// with an error records the error on its span and sets the span's status to
+// Error. A span is only started when the context already carries one, so
+// phases nest in the caller's trace rather than each starting a trace of its
+// own, and a caller that doesn't trace, like the Terraform provider, pays
+// nothing for them. Transport emits no spans: each of its
 // phases is exactly one HTTP request, which a tracing transport records.
 package phase
 
@@ -30,6 +32,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -143,37 +146,46 @@ func Observe(ctx context.Context, name string, d time.Duration) {
 	span.End(trace.WithTimestamp(end))
 }
 
-// Start begins timing one call of a phase. Call the returned function when the
-// call ends:
+// Start begins timing one call of a phase. Call the returned function with the
+// call's error, or nil, when the call ends:
 //
-//	defer phase.Start(ctx, phase.Fulcio)()
+//	done := phase.Start(ctx, phase.Fulcio)
+//	resp, err := client.SigningCert(req)
+//	done(err)
+//
+// A non-nil error is recorded on the phase's span and sets its status to
+// Error. It doesn't change what the histogram or a Recorder records.
 //
 // Use StartSpan instead when the phase passes a context on to work that may
 // be traced itself.
-func Start(ctx context.Context, name string) func() {
+func Start(ctx context.Context, name string) func(error) {
 	if traced(ctx) {
 		_, done := StartSpan(ctx, name)
 		return done
 	}
 	start := time.Now()
-	return func() { record(ctx, name, time.Since(start)) }
+	return func(error) { record(ctx, name, time.Since(start)) }
 }
 
 // StartSpan is Start, and also returns a context that carries the phase's
 // span. Pass it on so that spans for the phase's own work, such as the HTTP
 // requests of a tracing transport, nest under the phase. When ctx carries no
 // span, the returned context is ctx.
-func StartSpan(ctx context.Context, name string) (context.Context, func()) {
+func StartSpan(ctx context.Context, name string) (context.Context, func(error)) {
 	start := time.Now()
 	if !traced(ctx) {
-		return ctx, func() { record(ctx, name, time.Since(start)) }
+		return ctx, func(error) { record(ctx, name, time.Since(start)) }
 	}
 	ctx, span := tracer().Start(ctx, spanName(name),
 		trace.WithTimestamp(start),
 		trace.WithAttributes(AttributeKey.String(name)))
-	return ctx, func() {
+	return ctx, func(err error) {
 		end := time.Now()
 		record(ctx, name, end.Sub(start))
+		if err != nil {
+			span.RecordError(err, trace.WithTimestamp(end))
+			span.SetStatus(codes.Error, err.Error())
+		}
 		span.End(trace.WithTimestamp(end))
 	}
 }
