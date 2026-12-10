@@ -198,9 +198,9 @@ func (bs *BundleSigner) SignContent(ctx context.Context, content sign.Content) (
 	for attempt := 0; ; attempt++ {
 		// Every attempt ends in one transparency-log upload, and the
 		// Rekor v2 write client does not retry a 429 — gate it through
-		// the same limiter as the legacy paths.
-		if RekorRateLimiter != nil {
-			if err := RekorRateLimiter.Wait(ctx); err != nil {
+		// the Rekor v2 limiter.
+		if RekorV2RateLimiter != nil {
+			if err := RekorV2RateLimiter.Wait(ctx); err != nil {
 				if lastErr != nil {
 					// The deadline ran out (or would) before a retry
 					// got its turn, so report why the last attempt failed.

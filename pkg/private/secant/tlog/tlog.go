@@ -30,18 +30,25 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// RekorRateLimiter throttles all calls to Rekor (including retries from
-// createLogEntryWithRetry) to stay within rate limits. Defaults to 5 QPS with
-// a burst of 50.
-var RekorRateLimiter = &RateLimiter{limiter: rate.NewLimiter(5.0, 50)}
+// RekorRateLimiter throttles calls to Rekor v1 (including retries from
+// createLogEntryWithRetry) to stay within its public-good rate limit. Defaults
+// to 5 QPS with a burst of 50.
+var RekorRateLimiter = NewRateLimiter("v1", 5, 50)
+
+// RekorV2RateLimiter throttles Rekor v2 uploads from BundleSigner. It is
+// separate from RekorRateLimiter so that legacy v1 uploads made while dual
+// signing don't spend the v2 budget. The default of 10 QPS matches the
+// public-good log's per-IP limit; BundleSigner retries the 429s that the
+// server sends when it is over its own limit, so this is only a ceiling.
+var RekorV2RateLimiter = NewRateLimiter("v2", 10, 50)
 
 // rekorWaitSeconds is left unregistered so only hosts that opt in via
 // RegisterMetrics gather it.
-var rekorWaitSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+var rekorWaitSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 	Name:    "secant_rekor_rate_limiter_wait_duration_seconds",
 	Help:    "Seconds spent blocked acquiring tokens from the Rekor rate limiter.",
 	Buckets: prometheus.ExponentialBuckets(0.001, 3, 12),
-})
+}, []string{"log"})
 
 // RegisterMetrics registers the tlog collectors with r. Hosts that scrape
 // metrics call this once; the Terraform provider never does.
@@ -52,20 +59,37 @@ func RegisterMetrics(r prometheus.Registerer) error {
 // RateLimiter throttles acquires and records how long each one blocks.
 type RateLimiter struct {
 	limiter *rate.Limiter
+	wait    prometheus.Observer
 }
 
+// NewRateLimiter returns a limiter allowing qps tokens per second with the
+// given burst. log labels its wait-duration observations.
+func NewRateLimiter(log string, qps float64, burst int) *RateLimiter {
+	return &RateLimiter{
+		limiter: rate.NewLimiter(rate.Limit(qps), burst),
+		wait:    rekorWaitSeconds.WithLabelValues(log),
+	}
+}
+
+// SetLimit changes the rate and burst. It is safe to call while other
+// goroutines wait, so a host can size the limiter at startup without swapping
+// out the instance that secant's call sites share.
+func (r *RateLimiter) SetLimit(qps float64, burst int) {
+	r.limiter.SetLimit(rate.Limit(qps))
+	r.limiter.SetBurst(burst)
+}
+
+// Wait blocks until one token is available or ctx is done.
 func (r *RateLimiter) Wait(ctx context.Context) error {
-	start := time.Now()
-	err := r.limiter.Wait(ctx)
-	rekorWaitSeconds.Observe(time.Since(start).Seconds())
-	phase.Observe(ctx, phase.RekorRateLimitWait, time.Since(start))
-	return err
+	return r.WaitN(ctx, 1)
 }
 
+// WaitN blocks until n tokens are available or ctx is done, and records how
+// long it waited.
 func (r *RateLimiter) WaitN(ctx context.Context, n int) error {
 	start := time.Now()
 	err := r.limiter.WaitN(ctx, n)
-	rekorWaitSeconds.Observe(time.Since(start).Seconds())
+	r.wait.Observe(time.Since(start).Seconds())
 	phase.Observe(ctx, phase.RekorRateLimitWait, time.Since(start))
 	return err
 }

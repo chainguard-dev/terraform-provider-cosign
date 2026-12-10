@@ -18,11 +18,11 @@ import (
 )
 
 // fastSignRetries shrinks the backoff between sign attempts for one test and
-// turns off the Rekor rate limiter, whose tokens other tests share.
+// turns off the Rekor v2 rate limiter, whose tokens other tests share.
 func fastSignRetries(t *testing.T) {
-	prevMin, prevMax, prevLimiter := signRetryWaitMin, signRetryWaitMax, RekorRateLimiter
-	signRetryWaitMin, signRetryWaitMax, RekorRateLimiter = time.Millisecond, 10*time.Millisecond, nil
-	t.Cleanup(func() { signRetryWaitMin, signRetryWaitMax, RekorRateLimiter = prevMin, prevMax, prevLimiter })
+	prevMin, prevMax, prevLimiter := signRetryWaitMin, signRetryWaitMax, RekorV2RateLimiter
+	signRetryWaitMin, signRetryWaitMax, RekorV2RateLimiter = time.Millisecond, 10*time.Millisecond, nil
+	t.Cleanup(func() { signRetryWaitMin, signRetryWaitMax, RekorV2RateLimiter = prevMin, prevMax, prevLimiter })
 }
 
 // failing answers the first n requests with status, or every request if n is
