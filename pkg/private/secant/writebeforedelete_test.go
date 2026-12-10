@@ -30,6 +30,23 @@ type faultyRegistry struct {
 	mu     sync.Mutex
 	fail   func(*http.Request) bool
 	status int
+	before func(*http.Request)
+	after  func(*http.Request)
+}
+
+// hooking calls before with every request before it is served and after once
+// it has been, until it is called again. Either may be nil. before may block
+// to hold a request.
+func (f *faultyRegistry) hooking(before, after func(*http.Request)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.before, f.after = before, after
+}
+
+func (f *faultyRegistry) hooks() (before, after func(*http.Request)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.before, f.after
 }
 
 // failing makes the registry answer every request that matches with a 403,
@@ -63,11 +80,18 @@ func newFaultyTestRepo(t *testing.T, referrersSupport bool) (name.Repository, *f
 	reg := registry.New(registry.WithReferrersSupport(referrersSupport))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		f.record(req)
+		before, after := f.hooks()
+		if before != nil {
+			before(req)
+		}
 		if status := f.shouldFail(req); status != 0 {
 			http.Error(w, "injected failure", status)
 			return
 		}
 		reg.ServeHTTP(w, req)
+		if after != nil {
+			after(req)
+		}
 	}))
 	t.Cleanup(srv.Close)
 
