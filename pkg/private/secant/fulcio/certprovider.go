@@ -19,16 +19,30 @@ import (
 
 var _ sign.CertificateProvider = (*CachingCertProvider)(nil)
 
+// Option customizes the Fulcio client made by NewCertProvider and
+// NewCertProviderForURL.
+type Option func(*certProviderOptions)
+
+type certProviderOptions struct {
+	userAgent string
+}
+
+// WithUserAgent puts ua in front of sigstore-go's own User-Agent on each
+// request to Fulcio. An empty ua leaves requests unchanged.
+func WithUserAgent(ua string) Option {
+	return func(o *certProviderOptions) { o.userAgent = ua }
+}
+
 // NewCertProvider returns a sigstore-go Fulcio client for the Fulcio instance
 // selected from sc, configured as cosign configures it for bundle signing
 // except that it retries transient failures three times instead of once, and
 // sending requests through transport (http.DefaultTransport if nil).
-func NewCertProvider(sc *root.SigningConfig, transport http.RoundTripper) (sign.CertificateProvider, error) {
+func NewCertProvider(sc *root.SigningConfig, transport http.RoundTripper, opts ...Option) (sign.CertificateProvider, error) {
 	url, err := SelectURL(sc, time.Now())
 	if err != nil {
 		return nil, err
 	}
-	return NewCertProviderForURL(url, transport), nil
+	return NewCertProviderForURL(url, transport, opts...), nil
 }
 
 // SelectURL returns the URL of the Fulcio instance that sc selects at now.
@@ -44,12 +58,17 @@ func SelectURL(sc *root.SigningConfig, now time.Time) (string, error) {
 }
 
 // NewCertProviderForURL is NewCertProvider for the Fulcio instance at url.
-func NewCertProviderForURL(url string, transport http.RoundTripper) sign.CertificateProvider {
+func NewCertProviderForURL(url string, transport http.RoundTripper, opts ...Option) sign.CertificateProvider {
+	var o certProviderOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	return sign.NewFulcio(&sign.FulcioOptions{
 		BaseURL:   url,
 		Timeout:   30 * time.Second,
 		Retries:   3,
 		Transport: transport,
+		UserAgent: o.userAgent,
 	})
 }
 

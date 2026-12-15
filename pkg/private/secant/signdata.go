@@ -60,6 +60,7 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 				Timeout:   30 * time.Second,
 				Retries:   3,
 				Transport: tsaTransport,
+				UserAgent: bs.userAgent,
 			}))
 		}
 	}
@@ -92,6 +93,7 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 					Retries:   1,
 					Version:   svc.MajorAPIVersion,
 					Transport: rekorTransport,
+					UserAgent: bs.userAgent,
 				}),
 			})
 		}
