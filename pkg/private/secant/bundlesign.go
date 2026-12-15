@@ -61,6 +61,10 @@ type BundleSigner struct {
 	certs           sign.CertificateProvider
 	transport       http.RoundTripper
 
+	// rekorV2Header, if its value is set, goes on every request to a
+	// Rekor v2 log (see WithRekorV2Header).
+	rekorV2Header headerField
+
 	// scSource, if set, supplies the signing config in place of
 	// signingConfig (see WithSigningConfigLoader).
 	scSource *signingConfigSource
@@ -74,6 +78,7 @@ type bundleSignerConfig struct {
 	trustedMaterial root.TrustedMaterial
 	certs           sign.CertificateProvider
 	transport       http.RoundTripper
+	rekorV2Header   headerField
 	loader          SigningConfigLoader
 	loaderTTL       time.Duration
 	now             func() time.Time
@@ -108,6 +113,19 @@ func WithCertificateProvider(p sign.CertificateProvider) BundleSignerOption {
 // with WithCertificateProvider makes its own requests and ignores this.
 func WithTransport(rt http.RoundTripper) BundleSignerOption {
 	return func(c *bundleSignerConfig) { c.transport = rt }
+}
+
+// WithRekorV2Header sets the header name to value on each request to a Rekor
+// v2 log while signing, such as a token that exempts the caller from the
+// log's rate limits. Requests to Rekor v1 logs, Fulcio and timestamp
+// authorities, and to any host other than the log's own (after a redirect),
+// go out without it. An empty value leaves requests unchanged.
+func WithRekorV2Header(name, value string) BundleSignerOption {
+	return func(c *bundleSignerConfig) {
+		if value != "" {
+			c.rekorV2Header = headerField{name: name, value: value}
+		}
+	}
 }
 
 // NewBundleSigner loads SigningConfig and TrustedMaterial from TUF (unless
@@ -170,6 +188,7 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 		keypair:         keypair,
 		certs:           cfg.certs,
 		transport:       cfg.transport,
+		rekorV2Header:   cfg.rekorV2Header,
 		scSource:        scSource,
 	}, nil
 }
