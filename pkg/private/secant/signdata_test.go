@@ -1,6 +1,7 @@
 package secant
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -32,6 +33,10 @@ func (s staticOIDC) Provide(context.Context, string) (string, error) { return st
 type fakeSigstore struct {
 	vs                 *ca.VirtualSigstore
 	fulcio, tsa, rekor *httptest.Server
+
+	// rekorVersion is the Rekor API version the signing config gives the
+	// rekor server. Zero means 2. The server only answers v2 writes.
+	rekorVersion uint32
 }
 
 // newFakeSigstore starts the stand-in servers. A wrapper in wrap, keyed by
@@ -95,7 +100,7 @@ func (f *fakeSigstore) signer(t *testing.T, opts ...BundleSignerOption) *BundleS
 	anyOne := root.ServiceConfiguration{Selector: prototrustroot.ServiceSelector_ANY}
 	sc, err := root.NewSigningConfig(root.SigningConfigMediaType02,
 		svc(f.fulcio.URL, 1), nil,
-		svc(f.rekor.URL, 2), anyOne,
+		svc(f.rekor.URL, cmp.Or(f.rekorVersion, 2)), anyOne,
 		svc(f.tsa.URL, 1), anyOne)
 	if err != nil {
 		t.Fatal(err)
@@ -199,3 +204,186 @@ func (rt *recordingTransport) recorded() []recordedRequest {
 	defer rt.mu.Unlock()
 	return slices.Clone(rt.reqs)
 }
+
+const (
+	testBypassHeader = "X-Bypass-Rate-Limit"
+	testBypassToken  = "s3cret-token"
+)
+
+// headerRecorder wraps a stand-in server's handler and records the
+// testBypassHeader value of each request it gets, "" when absent.
+type headerRecorder struct {
+	mu     sync.Mutex
+	values map[string][]string
+}
+
+func (h *headerRecorder) wrap(name string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.mu.Lock()
+			if h.values == nil {
+				h.values = map[string][]string{}
+			}
+			h.values[name] = append(h.values[name], r.Header.Get(testBypassHeader))
+			h.mu.Unlock()
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func (h *headerRecorder) get(name string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.values[name])
+}
+
+// checkAbsent fails t unless each named server got requests and none of
+// them carried testBypassHeader.
+func (h *headerRecorder) checkAbsent(t *testing.T, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		got := h.get(name)
+		if len(got) == 0 {
+			t.Errorf("no %s requests", name)
+		}
+		for _, v := range got {
+			if v != "" {
+				t.Errorf("%s request carried %s", name, testBypassHeader)
+			}
+		}
+	}
+}
+
+// TestRekorV2Header checks that WithRekorV2Header puts its header on each
+// Rekor v2 write, including the writes of a signing retry, and on no Fulcio
+// or timestamp authority request, with or without WithTransport.
+func TestRekorV2Header(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []BundleSignerOption
+	}{
+		{name: "default transport"},
+		{name: "WithTransport", opts: []BundleSignerOption{WithTransport(&recordingTransport{})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastSignRetries(t)
+			rec := &headerRecorder{}
+			// The first Rekor write fails with a 502, so SignContent signs
+			// again.
+			rekor := &failing{n: 1, status: http.StatusBadGateway}
+			f := newFakeSigstore(t, map[string]func(http.Handler) http.Handler{
+				"fulcio": rec.wrap("fulcio"),
+				"tsa":    rec.wrap("tsa"),
+				"rekor":  func(next http.Handler) http.Handler { return rec.wrap("rekor")(rekor.wrap(next)) },
+			})
+			bs := f.signer(t, append(tc.opts, WithRekorV2Header(testBypassHeader, testBypassToken))...)
+
+			if _, err := bs.SignContent(context.Background(), testDSSEContent); err != nil {
+				t.Fatalf("SignContent: %v", err)
+			}
+			if got, want := rec.get("rekor"), []string{testBypassToken, testBypassToken}; !slices.Equal(got, want) {
+				t.Errorf("rekor %s values = %q, want %q", testBypassHeader, got, want)
+			}
+			rec.checkAbsent(t, "fulcio", "tsa")
+		})
+	}
+}
+
+// TestRekorV2HeaderAbsent checks that no request carries the header when the
+// option is unset or its value is empty.
+func TestRekorV2HeaderAbsent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []BundleSignerOption
+	}{
+		{name: "unset"},
+		{name: "empty value", opts: []BundleSignerOption{WithRekorV2Header(testBypassHeader, "")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastSignRetries(t)
+			rec := &headerRecorder{}
+			f := newFakeSigstore(t, map[string]func(http.Handler) http.Handler{
+				"fulcio": rec.wrap("fulcio"),
+				"tsa":    rec.wrap("tsa"),
+				"rekor":  rec.wrap("rekor"),
+			})
+			bs := f.signer(t, tc.opts...)
+
+			if _, err := bs.SignContent(context.Background(), testDSSEContent); err != nil {
+				t.Fatalf("SignContent: %v", err)
+			}
+			rec.checkAbsent(t, "fulcio", "tsa", "rekor")
+		})
+	}
+}
+
+// TestRekorV2HeaderNotOnRekorV1 checks that a Rekor v1 write goes out
+// without the header.
+func TestRekorV2HeaderNotOnRekorV1(t *testing.T) {
+	fastSignRetries(t)
+	rec := &headerRecorder{}
+	f := newFakeSigstore(t, map[string]func(http.Handler) http.Handler{
+		"tsa":   rec.wrap("tsa"),
+		"rekor": rec.wrap("rekor"),
+	})
+	f.rekorVersion = 1
+	// The Rekor v1 client checks the signature against the certificate
+	// before it writes, so the certificate has to be for the signing key,
+	// which the stand-in Fulcio server's isn't.
+	bs := f.signer(t,
+		WithCertificateProvider(newTestFulcio(t)),
+		WithRekorV2Header(testBypassHeader, testBypassToken))
+
+	// The stand-in Rekor only answers v2 writes, so the sign fails after
+	// the v1 write reaches it.
+	_, err := bs.SignContent(context.Background(), testDSSEContent)
+	if err == nil {
+		t.Fatal("SignContent succeeded against a Rekor that refuses v1 writes")
+	}
+	if strings.Contains(err.Error(), testBypassToken) {
+		t.Errorf("SignContent error %q contains the header value", err)
+	}
+	rec.checkAbsent(t, "tsa", "rekor")
+}
+
+// TestHeaderTransport checks that headerTransport sets its header only on
+// requests to its own scheme and host, and leaves the caller's request as
+// it was.
+func TestHeaderTransport(t *testing.T) {
+	var got []string
+	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		got = append(got, req.Header.Get(testBypassHeader))
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+	})
+	rt := &headerTransport{base: base, scheme: "https", host: "rekor.example.com", field: headerField{testBypassHeader, testBypassToken}}
+
+	for _, tc := range []struct {
+		url  string
+		want string
+	}{
+		{"https://rekor.example.com/api/v2/log/entries", testBypassToken},
+		{"https://REKOR.example.com/api/v2/log/entries", testBypassToken},
+		{"https://elsewhere.example.com/api/v2/log/entries", ""},
+		{"https://rekor.example.com:8443/api/v2/log/entries", ""},
+		{"http://rekor.example.com/api/v2/log/entries", ""},
+	} {
+		got = nil
+		req, err := http.NewRequest(http.MethodPost, tc.url, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.RoundTrip(req); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0] != tc.want {
+			t.Errorf("%s: sent %s = %q, want %q", tc.url, testBypassHeader, got, tc.want)
+		}
+		if v := req.Header.Get(testBypassHeader); v != "" {
+			t.Errorf("%s: caller's request modified", tc.url)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/chainguard-dev/terraform-provider-cosign/pkg/private/secant/phase"
@@ -61,9 +64,17 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 		}
 		for _, svc := range svcs {
 			rekorPhase := phase.RekorV1
+			rekorTransport := bs.transport
 			if svc.MajorAPIVersion == 2 {
 				usingRekorV2 = true
 				rekorPhase = phase.RekorV2
+				if bs.rekorV2Header.value != "" {
+					u, err := url.Parse(svc.URL)
+					if err != nil {
+						return nil, fmt.Errorf("parsing rekor log URL: %w", err)
+					}
+					rekorTransport = &headerTransport{base: rekorTransport, scheme: u.Scheme, host: u.Host, field: bs.rekorV2Header}
+				}
 			}
 			opts.TransparencyLogs = append(opts.TransparencyLogs, &timedTransparency{
 				phase: rekorPhase,
@@ -72,7 +83,7 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 					Timeout:   90 * time.Second,
 					Retries:   1,
 					Version:   svc.MajorAPIVersion,
-					Transport: bs.transport,
+					Transport: rekorTransport,
 				}),
 			})
 		}
@@ -101,4 +112,31 @@ func (t *timedTransparency) GetTransparencyLogEntry(ctx context.Context, keyOrCe
 	err := t.inner.GetTransparencyLogEntry(ctx, keyOrCertPEM, b)
 	done(err)
 	return err
+}
+
+// headerField is one HTTP header to add to requests.
+type headerField struct {
+	name, value string
+}
+
+// headerTransport sets field on requests to scheme://host and sends every
+// request through base, or http.DefaultTransport if base is nil. A request
+// to any other host, such as one a redirect leads to, goes out unchanged.
+type headerTransport struct {
+	base         http.RoundTripper
+	scheme, host string
+	field        headerField
+}
+
+func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if strings.EqualFold(req.URL.Scheme, t.scheme) && strings.EqualFold(req.URL.Host, t.host) {
+		// A RoundTripper must not modify the caller's request.
+		req = req.Clone(req.Context())
+		req.Header.Set(t.field.name, t.field.value)
+	}
+	return base.RoundTrip(req)
 }
