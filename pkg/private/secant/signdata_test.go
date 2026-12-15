@@ -387,3 +387,98 @@ func TestHeaderTransport(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// TestTSAHeader checks that WithTSAHeader puts its header on each timestamp
+// authority request, including the TSA client's own retry and the request of
+// a signing retry, and on no Fulcio or Rekor request, with or without
+// WithTransport.
+func TestTSAHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []BundleSignerOption
+	}{
+		{name: "default transport"},
+		{name: "WithTransport", opts: []BundleSignerOption{WithTransport(&recordingTransport{})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastSignRetries(t)
+			rec := &headerRecorder{}
+			// The first timestamp request fails with a 502, so the TSA
+			// client retries it. Its retries wait at least a second, so
+			// this test forces only one.
+			tsa := &failing{n: 1, status: http.StatusBadGateway}
+			// The first Rekor write fails with a 502, so SignContent signs
+			// again and asks the TSA for a new timestamp.
+			rekor := &failing{n: 1, status: http.StatusBadGateway}
+			f := newFakeSigstore(t, map[string]func(http.Handler) http.Handler{
+				"fulcio": rec.wrap("fulcio"),
+				"tsa":    func(next http.Handler) http.Handler { return rec.wrap("tsa")(tsa.wrap(next)) },
+				"rekor":  func(next http.Handler) http.Handler { return rec.wrap("rekor")(rekor.wrap(next)) },
+			})
+			bs := f.signer(t, append(tc.opts, WithTSAHeader(testBypassHeader, testBypassToken))...)
+
+			if _, err := bs.SignContent(context.Background(), testDSSEContent); err != nil {
+				t.Fatalf("SignContent: %v", err)
+			}
+			if got, want := rec.get("tsa"), []string{testBypassToken, testBypassToken, testBypassToken}; !slices.Equal(got, want) {
+				t.Errorf("tsa %s values = %q, want %q", testBypassHeader, got, want)
+			}
+			rec.checkAbsent(t, "fulcio", "rekor")
+		})
+	}
+}
+
+// TestTSAHeaderAbsent checks that no request carries the header when the
+// option is unset or its value is empty.
+func TestTSAHeaderAbsent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []BundleSignerOption
+	}{
+		{name: "unset"},
+		{name: "empty value", opts: []BundleSignerOption{WithTSAHeader(testBypassHeader, "")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastSignRetries(t)
+			rec := &headerRecorder{}
+			f := newFakeSigstore(t, map[string]func(http.Handler) http.Handler{
+				"fulcio": rec.wrap("fulcio"),
+				"tsa":    rec.wrap("tsa"),
+				"rekor":  rec.wrap("rekor"),
+			})
+			bs := f.signer(t, tc.opts...)
+
+			if _, err := bs.SignContent(context.Background(), testDSSEContent); err != nil {
+				t.Fatalf("SignContent: %v", err)
+			}
+			rec.checkAbsent(t, "fulcio", "tsa", "rekor")
+		})
+	}
+}
+
+// TestTSAAndRekorV2Headers checks that with both options set, each service
+// gets only its own header value, and Fulcio gets neither.
+func TestTSAAndRekorV2Headers(t *testing.T) {
+	const tsaToken = "tsa-token"
+	fastSignRetries(t)
+	rec := &headerRecorder{}
+	f := newFakeSigstore(t, map[string]func(http.Handler) http.Handler{
+		"fulcio": rec.wrap("fulcio"),
+		"tsa":    rec.wrap("tsa"),
+		"rekor":  rec.wrap("rekor"),
+	})
+	bs := f.signer(t,
+		WithTSAHeader(testBypassHeader, tsaToken),
+		WithRekorV2Header(testBypassHeader, testBypassToken))
+
+	if _, err := bs.SignContent(context.Background(), testDSSEContent); err != nil {
+		t.Fatalf("SignContent: %v", err)
+	}
+	if got, want := rec.get("tsa"), []string{tsaToken}; !slices.Equal(got, want) {
+		t.Errorf("tsa %s values = %q, want %q", testBypassHeader, got, want)
+	}
+	if got, want := rec.get("rekor"), []string{testBypassToken}; !slices.Equal(got, want) {
+		t.Errorf("rekor %s values = %q, want %q", testBypassHeader, got, want)
+	}
+	rec.checkAbsent(t, "fulcio")
+}

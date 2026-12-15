@@ -45,13 +45,21 @@ func (bs *BundleSigner) signData(ctx context.Context, content sign.Content, idTo
 			return nil, fmt.Errorf("selecting timestamp authorities: %w", err)
 		}
 		for _, svc := range svcs {
+			tsaTransport := phase.FixedTransport(bs.transport, phase.Timestamp)
+			if bs.tsaHeader.value != "" {
+				u, err := url.Parse(svc.URL)
+				if err != nil {
+					return nil, fmt.Errorf("parsing timestamp authority URL: %w", err)
+				}
+				tsaTransport = &headerTransport{base: tsaTransport, scheme: u.Scheme, host: u.Host, field: bs.tsaHeader}
+			}
 			// cosign retries once. Timestamp requests are safe to repeat,
 			// so retry them more and sign again less often.
 			opts.TimestampAuthorities = append(opts.TimestampAuthorities, sign.NewTimestampAuthority(&sign.TimestampAuthorityOptions{
 				URL:       svc.URL,
 				Timeout:   30 * time.Second,
 				Retries:   3,
-				Transport: phase.FixedTransport(bs.transport, phase.Timestamp),
+				Transport: tsaTransport,
 			}))
 		}
 	}
