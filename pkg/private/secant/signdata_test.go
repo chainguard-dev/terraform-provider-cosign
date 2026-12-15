@@ -21,6 +21,7 @@ import (
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/sigstore/sigstore-go/pkg/testing/ca"
+	"github.com/sigstore/sigstore-go/pkg/util"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -481,4 +482,109 @@ func TestTSAAndRekorV2Headers(t *testing.T) {
 		t.Errorf("rekor %s values = %q, want %q", testBypassHeader, got, want)
 	}
 	rec.checkAbsent(t, "fulcio")
+}
+
+// uaRecorder wraps a stand-in server's handler and records the User-Agent
+// of each request it gets.
+type uaRecorder struct {
+	mu     sync.Mutex
+	values map[string][]string
+}
+
+func (u *uaRecorder) wrap(name string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u.mu.Lock()
+			if u.values == nil {
+				u.values = map[string][]string{}
+			}
+			u.values[name] = append(u.values[name], r.UserAgent())
+			u.mu.Unlock()
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// check fails t unless each named server got requests and all of them
+// carried User-Agent want.
+func (u *uaRecorder) check(t *testing.T, want string, names ...string) {
+	t.Helper()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, name := range names {
+		got := u.values[name]
+		if len(got) == 0 {
+			t.Errorf("no %s requests", name)
+		}
+		for _, v := range got {
+			if v != want {
+				t.Errorf("%s User-Agent = %q, want %q", name, v, want)
+			}
+		}
+	}
+}
+
+// TestUserAgent checks that WithUserAgent prefixes sigstore-go's User-Agent
+// on each Fulcio, timestamp authority and Rekor v2 request, for the Fulcio
+// client NewBundleSigner makes from a fixed signing config and the one a
+// signing config loader's source makes, with or without WithTransport, and
+// that requests carry sigstore-go's own User-Agent when the option is unset
+// or empty.
+func TestUserAgent(t *testing.T) {
+	const ua = "test-service"
+	sdk := util.ConstructUserAgent()
+	for _, tc := range []struct {
+		name string
+		opts []BundleSignerOption
+		want string
+	}{
+		{name: "default transport", opts: []BundleSignerOption{WithUserAgent(ua)}, want: ua + " " + sdk},
+		{name: "WithTransport", opts: []BundleSignerOption{WithUserAgent(ua), WithTransport(&recordingTransport{})}, want: ua + " " + sdk},
+		{name: "unset", want: sdk},
+		{name: "empty", opts: []BundleSignerOption{WithUserAgent("")}, want: sdk},
+	} {
+		for _, loader := range []bool{false, true} {
+			name := tc.name
+			if loader {
+				name += "/loader"
+			}
+			t.Run(name, func(t *testing.T) {
+				rec := &uaRecorder{}
+				f := newFakeSigstore(t, map[string]func(http.Handler) http.Handler{
+					"fulcio": rec.wrap("fulcio"),
+					"tsa":    rec.wrap("tsa"),
+					"rekor":  rec.wrap("rekor"),
+				})
+				var bs *BundleSigner
+				if loader {
+					sc := testSigningConfig(t, f.fulcio.URL, f.rekor.URL, f.tsa.URL, time.Now().Add(-time.Hour), time.Time{})
+					load := func(context.Context) (*root.SigningConfig, error) { return sc, nil }
+					bs = loaderSignerWith(t, f, append([]BundleSignerOption{WithSigningConfigLoader(load, time.Hour)}, tc.opts...)...)
+				} else {
+					bs = f.signer(t, tc.opts...)
+				}
+
+				if _, err := bs.SignContent(context.Background(), testDSSEContent); err != nil {
+					t.Fatalf("SignContent: %v", err)
+				}
+				rec.check(t, tc.want, "fulcio", "tsa", "rekor")
+			})
+		}
+	}
+}
+
+// loaderSignerWith returns a BundleSigner made with opts that signs against
+// f's servers. opts must supply the signing config.
+func loaderSignerWith(t *testing.T, f *fakeSigstore, opts ...BundleSignerOption) *BundleSigner {
+	t.Helper()
+	enc := base64.RawURLEncoding.EncodeToString
+	token := enc([]byte(`{"alg":"none"}`)) + "." + enc([]byte(`{"sub":"signer","iss":"https://issuer.example.com"}`)) + ".sig"
+	bs, err := NewBundleSigner(staticOIDC(token), append([]BundleSignerOption{WithTrustedMaterial(f.vs)}, opts...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With no trusted material, sign.Bundle skips verifying the stand-in
+	// services' responses.
+	bs.trustedMaterial = nil
+	return bs
 }

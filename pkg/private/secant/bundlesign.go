@@ -69,6 +69,10 @@ type BundleSigner struct {
 	// authority (see WithTSAHeader).
 	tsaHeader headerField
 
+	// userAgent goes in front of sigstore-go's User-Agent on Fulcio,
+	// timestamp authority and Rekor requests (see WithUserAgent).
+	userAgent string
+
 	// scSource, if set, supplies the signing config in place of
 	// signingConfig (see WithSigningConfigLoader).
 	scSource *signingConfigSource
@@ -84,6 +88,7 @@ type bundleSignerConfig struct {
 	transport       http.RoundTripper
 	rekorV2Header   headerField
 	tsaHeader       headerField
+	userAgent       string
 	loader          SigningConfigLoader
 	loaderTTL       time.Duration
 	now             func() time.Time
@@ -146,6 +151,15 @@ func WithTSAHeader(name, value string) BundleSignerOption {
 	}
 }
 
+// WithUserAgent puts ua in front of sigstore-go's own User-Agent
+// ("sigstore-go/<version>") on each Fulcio, timestamp authority and Rekor
+// request made while signing. An empty ua leaves requests unchanged. A
+// certificate provider set with WithCertificateProvider makes its own
+// requests and ignores this.
+func WithUserAgent(ua string) BundleSignerOption {
+	return func(c *bundleSignerConfig) { c.userAgent = ua }
+}
+
 // NewBundleSigner loads SigningConfig and TrustedMaterial from TUF (unless
 // overridden via options) and generates an ephemeral keypair for signing.
 func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*BundleSigner, error) {
@@ -162,7 +176,7 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 			return nil, errors.New("WithSigningConfigLoader needs a positive TTL")
 		}
 		var err error
-		scSource, err = newSigningConfigSource(context.Background(), cfg.loader, cfg.loaderTTL, cfg.now, cfg.transport)
+		scSource, err = newSigningConfigSource(context.Background(), cfg.loader, cfg.loaderTTL, cfg.now, cfg.transport, cfg.userAgent)
 		if err != nil {
 			return nil, fmt.Errorf("loading signing config: %w", err)
 		}
@@ -189,7 +203,7 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 		cfg.certs = scSource
 	}
 	if cfg.certs == nil {
-		inner, err := fulcio.NewCertProvider(cfg.signingConfig, cfg.transport)
+		inner, err := fulcio.NewCertProvider(cfg.signingConfig, cfg.transport, fulcio.WithUserAgent(cfg.userAgent))
 		if err != nil {
 			return nil, fmt.Errorf("creating fulcio client: %w", err)
 		}
@@ -208,6 +222,7 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 		transport:       cfg.transport,
 		rekorV2Header:   cfg.rekorV2Header,
 		tsaHeader:       cfg.tsaHeader,
+		userAgent:       cfg.userAgent,
 		scSource:        scSource,
 	}, nil
 }

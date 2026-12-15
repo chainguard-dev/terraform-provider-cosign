@@ -64,6 +64,7 @@ type signingConfigSource struct {
 	ttl       time.Duration
 	now       func() time.Time
 	transport http.RoundTripper
+	userAgent string
 
 	// loading admits one reload at a time. It is a channel rather than a
 	// mutex so a forced reload can give up when its context ends.
@@ -83,7 +84,7 @@ type signingConfigSource struct {
 var _ sign.CertificateProvider = (*signingConfigSource)(nil)
 
 // newSigningConfigSource loads the first signing config, failing if it can't.
-func newSigningConfigSource(ctx context.Context, load SigningConfigLoader, ttl time.Duration, now func() time.Time, transport http.RoundTripper) (*signingConfigSource, error) {
+func newSigningConfigSource(ctx context.Context, load SigningConfigLoader, ttl time.Duration, now func() time.Time, transport http.RoundTripper, userAgent string) (*signingConfigSource, error) {
 	if now == nil {
 		now = time.Now
 	}
@@ -92,6 +93,7 @@ func newSigningConfigSource(ctx context.Context, load SigningConfigLoader, ttl t
 		ttl:       ttl,
 		now:       now,
 		transport: transport,
+		userAgent: userAgent,
 		loading:   make(chan struct{}, 1),
 	}
 	sc, err := load(ctx)
@@ -211,7 +213,7 @@ func (s *signingConfigSource) fulcioProvider(sc *root.SigningConfig) (sign.Certi
 	}
 	if url != s.fulcioURL || s.certs == nil {
 		s.fulcioURL = url
-		s.certs = fulcio.NewCachingCertProvider(fulcio.NewCertProviderForURL(url, s.transport))
+		s.certs = fulcio.NewCachingCertProvider(fulcio.NewCertProviderForURL(url, s.transport, fulcio.WithUserAgent(s.userAgent)))
 	}
 	return s.certs, nil
 }
