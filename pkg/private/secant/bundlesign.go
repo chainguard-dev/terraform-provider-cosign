@@ -65,6 +65,10 @@ type BundleSigner struct {
 	// Rekor v2 log (see WithRekorV2Header).
 	rekorV2Header headerField
 
+	// tsaHeader, if its value is set, goes on every request to a timestamp
+	// authority (see WithTSAHeader).
+	tsaHeader headerField
+
 	// scSource, if set, supplies the signing config in place of
 	// signingConfig (see WithSigningConfigLoader).
 	scSource *signingConfigSource
@@ -79,6 +83,7 @@ type bundleSignerConfig struct {
 	certs           sign.CertificateProvider
 	transport       http.RoundTripper
 	rekorV2Header   headerField
+	tsaHeader       headerField
 	loader          SigningConfigLoader
 	loaderTTL       time.Duration
 	now             func() time.Time
@@ -124,6 +129,19 @@ func WithRekorV2Header(name, value string) BundleSignerOption {
 	return func(c *bundleSignerConfig) {
 		if value != "" {
 			c.rekorV2Header = headerField{name: name, value: value}
+		}
+	}
+}
+
+// WithTSAHeader sets the header name to value on each request to a timestamp
+// authority while signing, such as a token that exempts the caller from the
+// authority's rate limits. Requests to Fulcio and Rekor logs, and to any host
+// other than the authority's own (after a redirect), go out without it. An
+// empty value leaves requests unchanged.
+func WithTSAHeader(name, value string) BundleSignerOption {
+	return func(c *bundleSignerConfig) {
+		if value != "" {
+			c.tsaHeader = headerField{name: name, value: value}
 		}
 	}
 }
@@ -189,6 +207,7 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 		certs:           cfg.certs,
 		transport:       cfg.transport,
 		rekorV2Header:   cfg.rekorV2Header,
+		tsaHeader:       cfg.tsaHeader,
 		scSource:        scSource,
 	}, nil
 }
