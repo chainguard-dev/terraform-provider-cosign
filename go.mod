@@ -6,7 +6,7 @@ require (
 	github.com/chainguard-dev/terraform-provider-oci v0.5.0
 	github.com/cyberphone/json-canonicalization v0.0.0-20241213102144-19d51d7fe467
 	github.com/go-openapi/runtime v0.34.0
-	github.com/go-openapi/strfmt v0.28.0
+	github.com/go-openapi/strfmt v0.28.2
 	github.com/go-openapi/swag/conv v0.30.0
 	github.com/google/certificate-transparency-go v1.5.0
 	github.com/google/go-cmp v0.7.0
