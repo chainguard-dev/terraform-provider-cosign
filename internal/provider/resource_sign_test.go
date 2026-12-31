@@ -70,7 +70,7 @@ func TestAccResourceCosignSign(t *testing.T) {
 			// Sign and verify the first image.
 			{
 				ConfigVariables: keyless,
-				Config: keylessVariables + fmt.Sprintf(`
+				Config: keylessVariables + legacyProvider + fmt.Sprintf(`
 resource "cosign_sign" "foo" {
   fulcio_url = var.fulcio_url
   rekor_url  = var.rekor_url
@@ -129,7 +129,7 @@ data "cosign_verify" "bar" {
 			// Update the sign resource to sign the second image, and verify that.
 			{
 				ConfigVariables: keyless,
-				Config: keylessVariables + fmt.Sprintf(`
+				Config: keylessVariables + legacyProvider + fmt.Sprintf(`
 resource "cosign_sign" "foo" {
   fulcio_url = var.fulcio_url
   rekor_url  = var.rekor_url
@@ -229,7 +229,7 @@ func TestAccResourceCosignSignConflict(t *testing.T) {
 				Steps: []resource.TestStep{
 					{
 						ConfigVariables: keyless,
-						Config: keylessVariables + fmt.Sprintf(`
+						Config: keylessVariables + legacyProvider + fmt.Sprintf(`
 		resource "cosign_sign" "foo" {
 		  fulcio_url = var.fulcio_url
 		  rekor_url  = var.rekor_url

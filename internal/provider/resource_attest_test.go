@@ -76,7 +76,7 @@ func TestAccResourceCosignAttest(t *testing.T) {
 			// Attest and verify the first image.
 			{
 				ConfigVariables: keyless,
-				Config: keylessVariables + fmt.Sprintf(`
+				Config: keylessVariables + legacyProvider + fmt.Sprintf(`
 resource "cosign_attest" "foo" {
   fulcio_url = var.fulcio_url
   rekor_url  = var.rekor_url
@@ -156,7 +156,7 @@ data "cosign_verify" "bar" {
 			// Update the resource to attest the second image (this time via a file!), and verify it.
 			{
 				ConfigVariables: keyless,
-				Config: keylessVariables + fmt.Sprintf(`
+				Config: keylessVariables + legacyProvider + fmt.Sprintf(`
 resource "cosign_attest" "foo" {
   fulcio_url = var.fulcio_url
   rekor_url  = var.rekor_url
@@ -292,6 +292,7 @@ data "cosign_verify" "bar" {
 
 provider "cosign" {
   default_attestation_entry_type = %q
+  default_signature_format       = "legacy"
 }
 
 resource "cosign_attest" "foo" {

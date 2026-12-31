@@ -53,6 +53,16 @@ variable "issuer" {}
 variable "subject" {}
 `
 
+// legacyProvider pins the provider's default signature format to legacy,
+// for the keyless tests that sign without a signature_format and verify
+// with a policy that checks legacy signatures. The default is bundle; the
+// tests that set signature_format cover bundle and both.
+const legacyProvider = `
+provider "cosign" {
+  default_signature_format = "legacy"
+}
+`
+
 // testKeyless returns the Sigstore instance the keyless tests sign against
 // and the identity they sign as, which .chainguard/ci/keyless.yaml sets up
 // in the environment, or skips the test without one. The provider signs with

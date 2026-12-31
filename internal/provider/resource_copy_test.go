@@ -42,7 +42,7 @@ func TestAccResourceCosignCopy(t *testing.T) {
 		Steps: []resource.TestStep{{
 			// Sign and copy the image, then verify the copy's signature.
 			ConfigVariables: keyless,
-			Config: keylessVariables + fmt.Sprintf(`
+			Config: keylessVariables + legacyProvider + fmt.Sprintf(`
 resource "cosign_sign" "foo" {
   fulcio_url = var.fulcio_url
   rekor_url  = var.rekor_url
