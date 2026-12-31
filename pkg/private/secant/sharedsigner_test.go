@@ -343,7 +343,7 @@ func TestSharedSignersShareOneCert(t *testing.T) {
 		}
 
 		// Bundle: verifies against the trusted root, with the same cert.
-		bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{Data: payload})
+		bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{DataReader: bytes.NewReader(payload)})
 		if err != nil {
 			t.Fatalf("SignContent as %s: %v", sub, err)
 		}
@@ -447,7 +447,7 @@ func TestSharedSignersConcurrentIdentities(t *testing.T) {
 				t.Errorf("as %s, the certificate annotation does not match the cert", sub)
 			}
 
-			bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{Data: []byte(sub)})
+			bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{DataReader: strings.NewReader(sub)})
 			if err != nil {
 				t.Errorf("SignContent as %s: %v", sub, err)
 				return
