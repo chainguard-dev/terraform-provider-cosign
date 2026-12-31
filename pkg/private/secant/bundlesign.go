@@ -36,6 +36,7 @@ import (
 	"github.com/sigstore/cosign/v3/pkg/oci/walk"
 	ctypes "github.com/sigstore/cosign/v3/pkg/types"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
@@ -46,7 +47,8 @@ import (
 )
 
 // BundleSigner holds the materials needed for the cosign v3 bundle signing path.
-// The ephemeral keypair is generated once and reused across all operations.
+// The ephemeral keypair, ECDSA P-256 with SHA-256 unless WithSigningAlgorithm
+// picks another, is generated once and reused across all operations.
 // Fulcio certificates come from a sign.CertificateProvider, by default a
 // fulcio.CachingCertProvider that caches them per OIDC identity until they
 // near expiry. Every sign asks the OIDC provider for a token, so a
@@ -60,6 +62,11 @@ type BundleSigner struct {
 	keypair         sign.Keypair
 	certs           sign.CertificateProvider
 	transport       http.RoundTripper
+
+	// legacyKeypair is the ECDSA P-256 keypair LegacySigner signs with:
+	// keypair itself when that is P-256, otherwise one of its own (see
+	// LegacySigner).
+	legacyKeypair sign.Keypair
 
 	// rekorV2Header, if its value is set, goes on every request to a
 	// Rekor v2 log (see WithRekorV2Header).
@@ -89,6 +96,7 @@ type bundleSignerConfig struct {
 	rekorV2Header   headerField
 	tsaHeader       headerField
 	userAgent       string
+	algorithm       protocommon.PublicKeyDetails
 	loader          SigningConfigLoader
 	loaderTTL       time.Duration
 	now             func() time.Time
@@ -99,6 +107,15 @@ type bundleSignerConfig struct {
 // not yet reflected in TUF (e.g. piloting a Rekor v2 instance).
 func WithSigningConfig(sc *root.SigningConfig) BundleSignerOption {
 	return func(c *bundleSignerConfig) { c.signingConfig = sc }
+}
+
+// WithSigningAlgorithm sets the algorithm of the ephemeral keypair bundles
+// are signed with, in place of ECDSA P-256 with SHA-256. Pick one that every
+// transparency log in the SigningConfig accepts: Rekor v1 checks DSSE
+// envelopes with SHA-256 whatever the key, so it can't log a bundle signed
+// with ECDSA P-384 and SHA-384, while Rekor v2 can.
+func WithSigningAlgorithm(alg protocommon.PublicKeyDetails) BundleSignerOption {
+	return func(c *bundleSignerConfig) { c.algorithm = alg }
 }
 
 // WithTrustedMaterial overrides the TrustedRoot that would otherwise be loaded
@@ -209,15 +226,28 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 		}
 		cfg.certs = fulcio.NewCachingCertProvider(inner)
 	}
-	keypair, err := sign.NewEphemeralKeypair(nil)
+	if cfg.algorithm == protocommon.PublicKeyDetails_PUBLIC_KEY_DETAILS_UNSPECIFIED {
+		cfg.algorithm = protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256
+	}
+	keypair, err := sign.NewEphemeralKeypair(&sign.EphemeralKeypairOptions{Algorithm: cfg.algorithm})
 	if err != nil {
 		return nil, fmt.Errorf("generating ephemeral keypair: %w", err)
+	}
+	var legacyKeypair sign.Keypair = keypair
+	if cfg.algorithm != protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256 {
+		legacyKeypair, err = sign.NewEphemeralKeypair(&sign.EphemeralKeypairOptions{
+			Algorithm: protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("generating ephemeral legacy keypair: %w", err)
+		}
 	}
 	return &BundleSigner{
 		oidc:            oidc,
 		signingConfig:   cfg.signingConfig,
 		trustedMaterial: cfg.trustedMaterial,
 		keypair:         keypair,
+		legacyKeypair:   legacyKeypair,
 		certs:           cfg.certs,
 		transport:       cfg.transport,
 		rekorV2Header:   cfg.rekorV2Header,
@@ -228,13 +258,18 @@ func NewBundleSigner(oidc fulcio.OIDCProvider, opts ...BundleSignerOption) (*Bun
 }
 
 // LegacySigner returns a legacy-format signer that shares this BundleSigner's
-// keypair, certificate provider and OIDC provider, so a caller signing both
-// formats gets one Fulcio certificate per identity and expiry window instead
-// of one per format. Its signatures carry the same certificate as this
-// BundleSigner's bundles, with the chain built from the BundleSigner's
-// TrustedMaterial (see fulcio.NewSharedSigner).
+// certificate provider and OIDC provider, with the chain of its signatures
+// built from the BundleSigner's TrustedMaterial (see fulcio.NewSharedSigner).
+//
+// Legacy signatures are always ECDSA P-256 with SHA-256: released cosign
+// verifies them with SHA-256 whatever the key, and Rekor v1 refuses, say, a
+// P-384 key with a SHA-256 digest. With the default signing algorithm it
+// shares the BundleSigner's keypair too, so a caller signing both formats
+// gets one Fulcio certificate per identity and expiry window, carried by
+// both. With another (see WithSigningAlgorithm) it signs with a P-256
+// keypair of its own, and gets a certificate of its own.
 func (bs *BundleSigner) LegacySigner() (*fulcio.SignerVerifier, error) {
-	return fulcio.NewSharedSigner(bs.oidc, bs.keypair, bs.certs, bs.trustedMaterial)
+	return fulcio.NewSharedSigner(bs.oidc, bs.legacyKeypair, bs.certs, bs.trustedMaterial)
 }
 
 // SignContent creates a protobuf bundle by signing the given content with a

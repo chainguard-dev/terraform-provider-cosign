@@ -25,6 +25,7 @@ import (
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
 	"github.com/sigstore/fulcio/pkg/api"
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	prototrustroot "github.com/sigstore/protobuf-specs/gen/pb-go/trustroot/v1"
 	"github.com/sigstore/rekor/pkg/generated/client"
 	"github.com/sigstore/sigstore-go/pkg/root"
@@ -51,11 +52,13 @@ const (
 )
 
 // validateBundleURLs reports an error if signature_format includes bundle,
-// use_rekor_v2 is set and fulcio_url or rekor_url is set to a non-default
-// value: use_rekor_v2 loads its endpoints from TUF, so the overrides would
-// silently do nothing.
-func validateBundleURLs(sigFmt, fulcioURL, rekorURL string, useRekorV2 bool) error {
-	if !shouldPerformBundle(sigFmt) || !useRekorV2 {
+// use_rekor_v2 is explicitly set to true and fulcio_url or rekor_url is set
+// to a non-default value: use_rekor_v2 loads its endpoints from TUF, so the
+// overrides would contradict it. When use_rekor_v2 is left unset (it defaults
+// to true), non-default endpoints quietly sign against Rekor v1 at those
+// addresses instead, as they did before Rekor v2 became the default.
+func validateBundleURLs(sigFmt, fulcioURL, rekorURL string, useRekorV2Set bool) error {
+	if !shouldPerformBundle(sigFmt) || !useRekorV2Set {
 		return nil
 	}
 	if !isDefaultEndpoints(fulcioURL, rekorURL) {
@@ -105,6 +108,9 @@ type ProviderOpts struct {
 	defaultSignatureFormat      string
 	timeout                     time.Duration
 	useRekorV2                  bool
+	// useRekorV2Set is whether use_rekor_v2 was explicitly set to true, as
+	// opposed to taking its default (see validateBundleURLs).
+	useRekorV2Set bool
 
 	oidc fulcio.OIDCProvider
 
@@ -179,6 +185,11 @@ func (p *ProviderOpts) getBundleSigner(fulcioURL, rekorURL string) (*secant.Bund
 	// them. When use_rekor_v2 is set, drive the bundle path at a Rekor v2
 	// instance by loading the Rekor v2 SigningConfig from TUF. Either is fed
 	// through the WithSigningConfig seam instead of the default config.
+	//
+	// Bundles logged to Rekor v2 are signed with ECDSA P-384 and SHA-384.
+	// Everything else stays on ECDSA P-256 and SHA-256: Rekor v1 checks DSSE
+	// envelopes with SHA-256 whatever the key, so it can't log a P-384 bundle,
+	// and legacy signatures have their own P-256 signer (see signerVerifier).
 	var opts []secant.BundleSignerOption
 	switch {
 	case !isDefaultEndpoints(fulcioURL, rekorURL):
@@ -192,7 +203,9 @@ func (p *ProviderOpts) getBundleSigner(fulcioURL, rekorURL string) (*secant.Bund
 		if err != nil {
 			return nil, fmt.Errorf("loading rekor v2 signing config: %w", err)
 		}
-		opts = append(opts, secant.WithSigningConfig(sc))
+		opts = append(opts,
+			secant.WithSigningConfig(sc),
+			secant.WithSigningAlgorithm(protocommon.PublicKeyDetails_PKIX_ECDSA_P384_SHA_384))
 	}
 	bs, err := secant.NewBundleSigner(p.oidc, opts...)
 	if err != nil {
@@ -235,7 +248,7 @@ func (p *Provider) Schema(ctx context.Context, req provider.SchemaRequest, resp 
 			},
 			"default_signature_format": schema.StringAttribute{
 				MarkdownDescription: fmt.Sprintf("Default signature format to use for signing. Valid values are '%s' (default), '%s', or '%s'. Can be overridden per-resource.",
-					signatureFormatLegacy, signatureFormatBundle, signatureFormatBoth),
+					signatureFormatBundle, signatureFormatLegacy, signatureFormatBoth),
 				Optional:   true,
 				Validators: []validator.String{SignatureFormatValidator{}},
 			},
@@ -245,7 +258,7 @@ func (p *Provider) Schema(ctx context.Context, req provider.SchemaRequest, resp 
 				Validators:          []validator.String{DurationValidator{}},
 			},
 			"use_rekor_v2": schema.BoolAttribute{
-				MarkdownDescription: fmt.Sprintf("When true, the bundle signing path targets Rekor v2 by loading the Rekor v2 SigningConfig from TUF instead of the default. Only affects '%s' and '%s' signing; ignored for '%s'. Cannot be combined with a non-default fulcio_url or rekor_url on a resource.",
+				MarkdownDescription: fmt.Sprintf("When true (the default), the bundle signing path targets Rekor v2 by loading the Rekor v2 SigningConfig from TUF, and signs bundles with ECDSA P-384 and SHA-384. When false, it uses the default SigningConfig, which logs to Rekor v1, and signs with ECDSA P-256 and SHA-256. Only affects '%s' and '%s' signing; ignored for '%s', which always signs with ECDSA P-256 and SHA-256. A resource with a non-default fulcio_url or rekor_url signs against Rekor v1 at those addresses with ECDSA P-256 and SHA-256 instead; setting use_rekor_v2 to true explicitly makes such a resource an error.",
 					signatureFormatBundle, signatureFormatBoth, signatureFormatLegacy),
 				Optional: true,
 			},
@@ -272,7 +285,7 @@ func (p *Provider) Configure(ctx context.Context, req provider.ConfigureRequest,
 		attestationEntryType = data.DefaultAttestationEntryType.ValueString()
 	}
 
-	defaultSignatureFormat := signatureFormatLegacy
+	defaultSignatureFormat := signatureFormatBundle
 	if !data.DefaultSignatureFormat.IsNull() && !data.DefaultSignatureFormat.IsUnknown() {
 		defaultSignatureFormat = data.DefaultSignatureFormat.ValueString()
 	}
@@ -287,9 +300,10 @@ func (p *Provider) Configure(ctx context.Context, req provider.ConfigureRequest,
 		timeout = d
 	}
 
-	useRekorV2 := false
+	useRekorV2, useRekorV2Set := true, false
 	if !data.UseRekorV2.IsNull() && !data.UseRekorV2.IsUnknown() {
 		useRekorV2 = data.UseRekorV2.ValueBool()
+		useRekorV2Set = useRekorV2
 	}
 
 	opts := &ProviderOpts{
@@ -300,6 +314,7 @@ func (p *Provider) Configure(ctx context.Context, req provider.ConfigureRequest,
 		defaultSignatureFormat:      defaultSignatureFormat,
 		timeout:                     timeout,
 		useRekorV2:                  useRekorV2,
+		useRekorV2Set:               useRekorV2Set,
 		signers:                     map[string]*fulcio.SignerVerifier{},
 		rekorClients:                map[string]*client.Rekor{},
 		bundleSigners:               map[bundleEndpoints]*secant.BundleSigner{},

@@ -85,7 +85,7 @@ func (r *SignResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Computed:            true,
 			},
 			"fulcio_url": schema.StringAttribute{
-				MarkdownDescription: "Address of sigstore PKI server (default https://fulcio.sigstore.dev). For 'bundle' signing, a non-default fulcio_url or rekor_url signs against Fulcio and Rekor v1 at these addresses instead of the TUF-configured endpoints (the trusted root still comes from TUF), and cannot be combined with the provider's use_rekor_v2.",
+				MarkdownDescription: "Address of sigstore PKI server (default https://fulcio.sigstore.dev). For 'bundle' signing, a non-default fulcio_url or rekor_url signs against Fulcio and Rekor v1 at these addresses, with ECDSA P-256 and SHA-256, instead of the TUF-configured endpoints (the trusted root still comes from TUF). It does so although the provider's use_rekor_v2 defaults to true, and is an error if use_rekor_v2 is explicitly set to true.",
 				Optional:            true,
 				Computed:            true,
 				Default:             stringdefault.StaticString(defaultFulcioURL),
@@ -149,7 +149,7 @@ func (r *SignResource) doSign(ctx context.Context, data *SignResourceModel) (str
 		sigFmt = data.SignatureFormat.ValueString()
 	}
 
-	if err := validateBundleURLs(sigFmt, data.FulcioURL.ValueString(), data.RekorURL.ValueString(), r.popts.useRekorV2); err != nil {
+	if err := validateBundleURLs(sigFmt, data.FulcioURL.ValueString(), data.RekorURL.ValueString(), r.popts.useRekorV2Set); err != nil {
 		return "", nil, err
 	}
 
