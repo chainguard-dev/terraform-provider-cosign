@@ -94,7 +94,7 @@ func TestBundleSignerSignsAsCallerIdentity(t *testing.T) {
 
 	for _, sub := range []string{"org-a/identity", "org-b/identity", "org-a/identity", "org-b/identity"} {
 		ctx := context.WithValue(context.Background(), subjectCtxKey{}, sub)
-		bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{Data: []byte("x")})
+		bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{DataReader: strings.NewReader("x")})
 		if err != nil {
 			t.Fatalf("SignContent as %s: %v", sub, err)
 		}

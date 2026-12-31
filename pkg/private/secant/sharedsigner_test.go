@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 	ctx509util "github.com/google/certificate-transparency-go/x509util"
 	"github.com/sigstore/cosign/v3/pkg/oci/static"
 	"github.com/sigstore/fulcio/pkg/api"
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	sgbundle "github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
@@ -343,7 +345,7 @@ func TestSharedSignersShareOneCert(t *testing.T) {
 		}
 
 		// Bundle: verifies against the trusted root, with the same cert.
-		bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{Data: payload})
+		bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{DataReader: bytes.NewReader(payload)})
 		if err != nil {
 			t.Fatalf("SignContent as %s: %v", sub, err)
 		}
@@ -447,7 +449,7 @@ func TestSharedSignersConcurrentIdentities(t *testing.T) {
 				t.Errorf("as %s, the certificate annotation does not match the cert", sub)
 			}
 
-			bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{Data: []byte(sub)})
+			bundleBytes, err := bs.SignContent(ctx, &sign.PlainData{DataReader: strings.NewReader(sub)})
 			if err != nil {
 				t.Errorf("SignContent as %s: %v", sub, err)
 				return
@@ -471,6 +473,102 @@ func TestSharedSignersConcurrentIdentities(t *testing.T) {
 
 	if got := f.fetchCount(); got != len(subs) {
 		t.Errorf("Fulcio fetches = %d, want %d (one per identity)", got, len(subs))
+	}
+}
+
+// TestP384BundlesKeepP256Legacy checks that a BundleSigner made with
+// WithSigningAlgorithm(P-384) signs bundles with a P-384 key and SHA-384,
+// while its LegacySigner signs with a P-256 key of its own and SHA-256, as
+// released cosign and Rekor v1 need, under a cert for that key.
+func TestP384BundlesKeepP256Legacy(t *testing.T) {
+	f := newTestFulcio(t)
+	sc, err := root.NewSigningConfig(root.SigningConfigMediaType02, nil, nil, nil, root.ServiceConfiguration{}, nil, root.ServiceConfiguration{})
+	if err != nil {
+		t.Fatalf("NewSigningConfig: %v", err)
+	}
+	bs, err := NewBundleSigner(subjectOIDCProvider{},
+		WithSigningConfig(sc),
+		WithTrustedMaterial(f.trustedRoot),
+		WithCertificateProvider(fulcio.NewCachingCertProvider(f)),
+		WithSigningAlgorithm(protocommon.PublicKeyDetails_PKIX_ECDSA_P384_SHA_384))
+	if err != nil {
+		t.Fatalf("NewBundleSigner: %v", err)
+	}
+	legacy, err := bs.LegacySigner()
+	if err != nil {
+		t.Fatalf("LegacySigner: %v", err)
+	}
+
+	const sub = "org-a/identity"
+	ctx := context.WithValue(context.Background(), subjectCtxKey{}, sub)
+	payload := []byte(`{}`)
+
+	bundleBytes, err := bs.SignContent(ctx, &sign.DSSEData{Data: payload, PayloadType: "application/vnd.in-toto+json"})
+	if err != nil {
+		t.Fatalf("SignContent: %v", err)
+	}
+	var b sgbundle.Bundle
+	if err := b.UnmarshalJSON(bundleBytes); err != nil {
+		t.Fatalf("unmarshaling bundle: %v", err)
+	}
+	verifier, err := verify.NewVerifier(f.trustedRoot, verify.WithSignedCertificateTimestamps(1), verify.WithCurrentTime())
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+	if _, err := verifier.Verify(&b, verify.NewPolicy(verify.WithoutArtifactUnsafe(), verify.WithoutIdentitiesUnsafe())); err != nil {
+		t.Errorf("bundle does not verify: %v", err)
+	}
+	bundleCert, err := x509.ParseCertificate(b.GetVerificationMaterial().GetCertificate().GetRawBytes())
+	if err != nil {
+		t.Fatalf("parsing bundle cert: %v", err)
+	}
+	if pub, ok := bundleCert.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P384() {
+		t.Errorf("bundle cert key = %T, want an ECDSA P-384 key", bundleCert.PublicKey)
+	}
+	// The DSSE signature is over the PAE hashed with SHA-384, not SHA-256.
+	env := b.GetDsseEnvelope()
+	pae := []byte(fmt.Sprintf("DSSEv1 %d %s %d %s", len(env.PayloadType), env.PayloadType, len(env.Payload), env.Payload))
+	v384, err := signature.LoadVerifier(bundleCert.PublicKey, crypto.SHA384)
+	if err != nil {
+		t.Fatalf("LoadVerifier: %v", err)
+	}
+	if err := v384.VerifySignature(bytes.NewReader(env.Signatures[0].Sig), bytes.NewReader(pae)); err != nil {
+		t.Errorf("bundle signature does not verify with SHA-384: %v", err)
+	}
+
+	sig, err := legacy.Cosign(ctx, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("Cosign: %v", err)
+	}
+	legacyCert, err := sig.Cert()
+	if err != nil {
+		t.Fatalf("legacy cert: %v", err)
+	}
+	if pub, ok := legacyCert.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P256() {
+		t.Errorf("legacy cert key = %T, want an ECDSA P-256 key", legacyCert.PublicKey)
+	}
+	if got := legacyCert.Subject.CommonName; got != sub {
+		t.Errorf("legacy signed as %q with a cert for %q", sub, got)
+	}
+	b64, err := sig.Base64Signature()
+	if err != nil {
+		t.Fatalf("legacy signature: %v", err)
+	}
+	rawSig, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatalf("decoding legacy signature: %v", err)
+	}
+	// As released cosign verifies legacy signatures: SHA-256, whatever the key.
+	v256, err := signature.LoadVerifier(legacyCert.PublicKey, crypto.SHA256)
+	if err != nil {
+		t.Fatalf("LoadVerifier: %v", err)
+	}
+	if err := v256.VerifySignature(bytes.NewReader(rawSig), bytes.NewReader(payload)); err != nil {
+		t.Errorf("legacy signature does not verify with SHA-256: %v", err)
+	}
+
+	if got := f.fetchCount(); got != 2 {
+		t.Errorf("Fulcio fetches = %d, want 2 (one per key)", got)
 	}
 }
 

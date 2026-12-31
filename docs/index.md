@@ -31,9 +31,9 @@ data "cosign_verify" "example" {
 ### Optional
 
 - `default_attestation_entry_type` (String) Default Rekor entry type to use for attestations. Valid values are 'intoto' (default) or 'dsse'.
-- `default_signature_format` (String) Default signature format to use for signing. Valid values are 'legacy' (default), 'bundle', or 'both'. Can be overridden per-resource.
+- `default_signature_format` (String) Default signature format to use for signing. Valid values are 'bundle' (default), 'legacy', or 'both'. Can be overridden per-resource.
 - `timeout` (String) Timeout for signing and attestation operations, as a Go duration string (e.g. '5m', '10m'). Defaults to '3m'.
-- `use_rekor_v2` (Boolean) When true, the bundle signing path targets Rekor v2 by loading the Rekor v2 SigningConfig from TUF instead of the default. Only affects 'bundle' and 'both' signing; ignored for 'legacy'. Cannot be combined with a non-default fulcio_url or rekor_url on a resource.
+- `use_rekor_v2` (Boolean) When true (the default), the bundle signing path targets Rekor v2 by loading the Rekor v2 SigningConfig from TUF, and signs bundles with ECDSA P-384 and SHA-384. When false, it uses the default SigningConfig, which logs to Rekor v1, and signs with ECDSA P-256 and SHA-256. Only affects 'bundle' and 'both' signing; ignored for 'legacy', which always signs with ECDSA P-256 and SHA-256. A resource with a non-default fulcio_url or rekor_url signs against Rekor v1 at those addresses with ECDSA P-256 and SHA-256 instead; setting use_rekor_v2 to true explicitly makes such a resource an error.
 
 ## Sign
 
